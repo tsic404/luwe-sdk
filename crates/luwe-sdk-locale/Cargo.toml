@@ -1,0 +1,15 @@
+[package]
+name = "luwe-sdk-locale"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+repository = "https://github.com/tsic404/luwe-sdk"
+description = "Headless localization, message catalog and regional formatting library for LUWE"
+
+[dependencies]
+fixed_decimal = "0.7.3"
+icu = { version = "2.4.0", default-features = false, features = ["serde", "sync"] }
+icu_locale_fallback = { version = "2.4.0", default-features = false }
+icu_provider = { version = "2.4.0", default-features = false, features = ["serde", "sync"] }
+icu_provider_adapters = { version = "2.4.0", default-features = false, features = ["serde"] }
+icu_provider_blob = { version = "2.4.0", default-features = false, features = ["alloc"] }

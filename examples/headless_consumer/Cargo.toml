@@ -1,0 +1,11 @@
+[package]
+name = "luwe-sdk-headless-consumer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+publish = false
+
+[workspace]
+
+[dependencies]
+luwe-sdk-locale = "0.1.0"

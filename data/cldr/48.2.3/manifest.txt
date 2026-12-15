@@ -1,0 +1,6 @@
+luwe-sdk-data 1
+kind cldr
+version 48.2.3
+generator cldr-data icu@2.3.0
+file blob d7717372842fcbd4685b1776de4107ba3909a6492110f403cdc9d0fd14305dfb
+file locales.txt 9e36c709de0dcc8fbd46cec180daf0ffbfa0692b28cdb2a337215536af77d5ba

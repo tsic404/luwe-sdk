@@ -1,0 +1,222 @@
+# Maintainer: LUWE SDK maintainers <sdk@luwe.invalid>
+#
+# The packages are built from this checkout plus the pinned data sources below.
+# Generated ICU4X CLDR blobs are never committed: the generator runs in build()
+# from the pinned ICU4X/CLDR sources, so the packages stay reproducible and the
+# repository only carries text fixtures and manifests.
+pkgbase=luwe-sdk
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Locale and GTK 4 control libraries for LUWE applications"
+arch=('x86_64')
+url="https://github.com/tsic404/luwe-sdk"
+license=('unknown')
+depends=()
+makedepends=('cargo' 'python' 'libarchive')
+options=('!strip')
+
+# Both values are part of the release contract (C-39): the control package's
+# minimum GTK 4 version is compared against the first-install baseline, and the
+# Rust minimum is mirrored in the crate metadata.
+_gtk4_min=4.8
+_rust_min=1.88
+
+# Pinned data generators, CLDR JSON and IANA tzdb sources.
+_icu4x_short=icu@2.3.0
+_icu4x_full=icu@2.4.0
+
+_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+source=(
+    "icu4x-2.3.0.tar.gz::https://codeload.github.com/unicode-org/icu4x/tar.gz/refs/tags/icu%402.3.0"
+    "icu4x-2.4.0.tar.gz::https://codeload.github.com/unicode-org/icu4x/tar.gz/refs/tags/icu%402.4.0"
+    "cldr-48.2.3-json-full.zip::https://github.com/unicode-org/cldr-json/releases/download/48.2.3/cldr-48.2.3-json-full.zip"
+    "cldr-49.0.0-json-full.zip::https://github.com/unicode-org/cldr-json/releases/download/49.0.0/cldr-49.0.0-json-full.zip"
+    "tzdata2024a.tar.gz::https://data.iana.org/time-zones/releases/tzdata2024a.tar.gz"
+    "tzdata2025b.tar.gz::https://data.iana.org/time-zones/releases/tzdata2025b.tar.gz"
+)
+sha256sums=(
+    '932bdb9389bb3e320f81fab12cfe804a04b8fd91a7e220980a4ef6e671ff29a5'
+    'a21796945e1f797157d18bba04a0458a4eb9e93e215e99fe654679f8ee9142d7'
+    'd580253a99baea84f7fc361b91a73023f2268331a1671244cf8180b4e008e0e4'
+    '3b1f5d684d29c541d3acf91fe834b3fe36ae0f34775e3ee50e93558bf14ca174'
+    '0d0434459acbd2059a7a8da1f3304a84a86591f6ed69c6248fffa502b6edffe3'
+    '11810413345fc7805017e27ea9fa4885fd74cd61b2911711ad038f5d28d71474'
+)
+# The CLDR zips and IANA tzdb tarballs are extracted into dedicated directories
+# in build(): the zips have flat roots that would otherwise overwrite each other,
+# and the tzdb tarballs are compiled with `zic` into the generated `zones.txt`
+# tables (`packaging/tzdb-zones.py`), so those tables are never committed.
+noextract=(
+    "cldr-48.2.3-json-full.zip"
+    "cldr-49.0.0-json-full.zip"
+    "tzdata2024a.tar.gz"
+    "tzdata2025b.tar.gz"
+)
+
+pkgname=(
+    luwe-sdk-cargo-source
+    luwe-sdk-locale-runtime
+    luwe-sdk-locale-dev
+    luwe-sdk-controls-runtime
+    luwe-sdk-controls-dev
+)
+
+_datagen() {
+    # Builds the pinned datagen binary from the unpacked ICU4X source unless
+    # the shared cache already provides it.
+    local tag=$1 release=$2 cache=$3
+    local bin="$cache/datagen/$tag/icu4x-datagen"
+    [ -x "$bin" ] && return
+    CARGO_TARGET_DIR="$cache/target/$tag" \
+        cargo build --release --locked -p icu4x-datagen \
+        --manifest-path "$srcdir/icu4x-icu-$release/Cargo.toml"
+    install -Dm755 "$cache/target/$tag/release/icu4x-datagen" "$bin"
+}
+
+build() {
+    cd "$_root"
+
+    # Pinned data sources: reuse a prebuilt cache when CI provides one.
+    local cache="${LUWE_SDK_DATA_CACHE:-$srcdir/luwe-sdk-data-cache}"
+    mkdir -p "$cache/archives" "$cache/datagen/icu@2.3.0" "$cache/datagen/icu@2.4.0"
+    local version
+    for version in 48.2.3 49.0.0; do
+        local root="$cache/cldr/$version"
+        if [ ! -d "$root/cldr-core" ]; then
+            mkdir -p "$root"
+            bsdtar -xf "$srcdir/cldr-$version-json-full.zip" -C "$root"
+        fi
+    done
+    _datagen "$_icu4x_short" 2.3.0 "$cache"
+    _datagen "$_icu4x_full" 2.4.0 "$cache"
+
+    for tz in 2024a 2025b; do
+        cp "$srcdir/tzdata$tz.tar.gz" "$cache/archives/tzdata$tz.tar.gz"
+    done
+
+    install -d "$srcdir/data"
+    cp -a "$_root/data/cldr" "$srcdir/data/"
+    LUWE_SDK_DATA_ROOT="$srcdir/data" \
+        LUWE_SDK_DATA_CACHE="$cache" \
+        LUWE_SDK_DATA_OFFLINE=1 \
+        "$_root/packaging/generate-data.sh"
+
+    cargo vendor --locked "$srcdir/vendor" >/dev/null 2>&1
+
+    # The two workspace crates are installed as directory-source entries with
+    # checksums so `cargo --offline` accepts them like any vendored crate.
+    for crate in luwe-sdk-locale luwe-sdk-controls; do
+        rm -rf "$srcdir/vendor/$crate-$pkgver"
+        cp -a "$_root/crates/$crate" "$srcdir/vendor/$crate-$pkgver"
+        python3 "$_root/packaging/vendor-checksums.py" "$srcdir/vendor/$crate-$pkgver"
+    done
+
+    install -d "$srcdir/metadata"
+    # Directory sources must contain every crate a manifest mentions, including
+    # optional dependencies such as `icu_experimental`. The shared source package
+    # therefore carries all non-GTK vendored crates (headless installs stay free
+    # of GTK), while the controls dev package owns the GTK stack.
+    : >"$srcdir/metadata/shared-vendor-dirs.txt"
+    : >"$srcdir/metadata/controls-vendor-dirs.txt"
+    local entry name
+    for entry in "$srcdir"/vendor/*; do
+        name=$(basename "$entry")
+        case $name in
+            gtk4* | gdk4* | gsk4* | glib* | gio* | gobject* | graphene* | pango* | \
+                cairo* | gdk-pixbuf* | atk* | system-deps* | pkg-config* | field-offset*)
+                printf '%s\n' "$name" >>"$srcdir/metadata/controls-vendor-dirs.txt"
+                ;;
+            *)
+                printf '%s\n' "$name" >>"$srcdir/metadata/shared-vendor-dirs.txt"
+                ;;
+        esac
+    done
+
+    local cldr_versions tzdb_versions
+    cldr_versions=$(find "$srcdir/data/cldr" -mindepth 1 -maxdepth 1 -type d -printf '"%f"\n' | sort | paste -sd, -)
+    tzdb_versions=$(find "$srcdir/data/tzdb" -mindepth 1 -maxdepth 1 -type d -printf '"%f"\n' | sort | paste -sd, -)
+
+    cat >"$srcdir/metadata/luwe-sdk-locale.toml" <<EOF
+crate = "luwe-sdk-locale"
+version = "$pkgver"
+api_version = "$pkgver"
+mf2_syntax_version = "MF2 2.0"
+cldr_versions = [$cldr_versions]
+tzdb_versions = [$tzdb_versions]
+EOF
+
+    cat >"$srcdir/metadata/luwe-sdk-controls.toml" <<EOF
+crate = "luwe-sdk-controls"
+version = "$pkgver"
+api_version = "$pkgver"
+mf2_syntax_version = "MF2 2.0"
+minimum_gtk_version = "$_gtk4_min"
+minimum_rust_version = "$_rust_min"
+EOF
+}
+
+package_luwe-sdk-cargo-source() {
+    pkgdesc="Cargo directory source and source replacement template for the LUWE SDK crates"
+    depends=()
+
+    install -d "$pkgdir/usr/share/luwe-sdk/cargo/vendor"
+    cp -a "$srcdir/vendor/luwe-sdk-locale-$pkgver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    cp -a "$srcdir/vendor/luwe-sdk-controls-$pkgver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    local crate
+    while read -r crate; do
+        cp -a "$srcdir/vendor/$crate" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    done <"$srcdir/metadata/shared-vendor-dirs.txt"
+    install -Dm644 "$_root/packaging/cargo-config.toml" "$pkgdir/usr/share/luwe-sdk/cargo/config.toml"
+}
+
+package_luwe-sdk-locale-runtime() {
+    pkgdesc="Versioned CLDR/tzdb data and metadata for the LUWE localization library"
+    depends=('glibc')
+
+    install -d "$pkgdir/usr/share/luwe-sdk/data"
+    cp -a "$srcdir/data/cldr" "$srcdir/data/tzdb" "$pkgdir/usr/share/luwe-sdk/data/"
+    install -Dm644 "$srcdir/metadata/luwe-sdk-locale.toml" \
+        "$pkgdir/usr/share/luwe-sdk/metadata/luwe-sdk-locale.toml"
+}
+
+package_luwe-sdk-locale-dev() {
+    pkgdesc="Development package for the LUWE localization library"
+    depends=(
+        "luwe-sdk-cargo-source=$pkgver-$pkgrel"
+        "luwe-sdk-locale-runtime=$pkgver-$pkgrel"
+    )
+
+    install -Dm644 "$_root/docs/developer-guide.md" \
+        "$pkgdir/usr/share/doc/luwe-sdk-locale/developer-guide.md"
+    install -Dm644 "$_root/docs/packaging.md" \
+        "$pkgdir/usr/share/doc/luwe-sdk-locale/packaging.md"
+}
+
+package_luwe-sdk-controls-runtime() {
+    pkgdesc="GTK 4 runtime dependency declaration for the LUWE controls library"
+    depends=('glibc' "gtk4>=$_gtk4_min")
+
+    install -Dm644 "$srcdir/metadata/luwe-sdk-controls.toml" \
+        "$pkgdir/usr/share/luwe-sdk/metadata/luwe-sdk-controls.toml"
+}
+
+package_luwe-sdk-controls-dev() {
+    pkgdesc="Development package for the LUWE GTK 4 controls library"
+    depends=(
+        "luwe-sdk-cargo-source=$pkgver-$pkgrel"
+        "luwe-sdk-controls-runtime=$pkgver-$pkgrel"
+        "gtk4>=$_gtk4_min"
+    )
+
+    install -d "$pkgdir/usr/share/luwe-sdk/cargo/vendor"
+    local crate
+    while read -r crate; do
+        cp -a "$srcdir/vendor/$crate" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    done <"$srcdir/metadata/controls-vendor-dirs.txt"
+
+    install -Dm644 "$_root/docs/developer-guide.md" \
+        "$pkgdir/usr/share/doc/luwe-sdk-controls/developer-guide.md"
+    install -Dm644 "$_root/docs/packaging.md" \
+        "$pkgdir/usr/share/doc/luwe-sdk-controls/packaging.md"
+}

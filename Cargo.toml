@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/luwe-sdk-locale", "crates/luwe-sdk-controls"]
+resolver = "2"
+exclude = ["examples/headless_consumer", "examples/graphical_consumer"]
+
+[patch.crates-io]
+luwe-sdk-locale = { path = "crates/luwe-sdk-locale" }
