@@ -1,0 +1,213 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # GitHub-hosted runner; the job itself runs on the declared Arch baseline.
+    runs-on: ubuntu-24.04
+    container: archlinux:base-20261213.0.638843
+    steps:
+      - name: Configure the declared Arch Linux Archive snapshot
+        run: |
+          printf 'Server = https://archive.archlinux.org/repos/2026/12/13/$repo/os/$arch\n' \
+            > /etc/pacman.d/mirrorlist
+          sed -i '/^\[options\]/a DisableDownloadTimeout' /etc/pacman.conf
+          pacman -Sy --noconfirm
+      - name: Install baseline toolchain and GTK 4
+        run: |
+          pacman -S --noconfirm --needed git rust curl python tzdata libarchive gtk4 xorg-server-xvfb xorg-xauth pkgconf xdotool
+      - uses: actions/checkout@v4
+      - name: Cache pinned source archives
+        uses: actions/cache@v4
+        with:
+          path: .cache/luwe-sdk-data/archives
+          key: luwe-sdk-archives-${{ runner.os }}-icu4x-2.3.0-b1cec62bb76ddd8f1f7f52616997f0f243d5eb9e-icu4x-2.4.0-031d9e89f6a3fd26a14491e090729d46094328fd-cldr-d580253a99baea84-3b1f5d684d29c541
+      - name: Cache pinned datagen builds
+        uses: actions/cache@v4
+        with:
+          path: .cache/luwe-sdk-data/datagen
+          key: luwe-sdk-datagen-${{ runner.os }}-icu4x-2.3.0-b1cec62bb76ddd8f1f7f52616997f0f243d5eb9e-icu4x-2.4.0-031d9e89f6a3fd26a14491e090729d46094328fd
+      - name: Fetch pinned CLDR and ICU4X sources
+        timeout-minutes: 15
+        run: |
+          start=$(date +%s)
+          env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh fetch
+          echo "Fetch pinned CLDR and ICU4X sources: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Extract the pinned CLDR trees
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh extract
+          echo "Extract the pinned CLDR trees: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build datagen 2.4.0 (icu@2.4.0)
+        timeout-minutes: 25
+        run: |
+          start=$(date +%s)
+          env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh datagen icu@2.4.0
+          echo "Build datagen 2.4.0 (icu@2.4.0): $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build datagen 2.3.0 (icu@2.3.0)
+        timeout-minutes: 25
+        run: |
+          start=$(date +%s)
+          env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh datagen icu@2.3.0
+          echo "Build datagen 2.3.0 (icu@2.3.0): $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Generate the pinned CLDR blobs
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh blobs
+          echo "Generate the pinned CLDR blobs: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Generate the pinned IANA zone tables
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh tzdb
+          echo "Generate the pinned IANA zone tables: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check the declared snapshot, repositories and toolchain
+        run: LUWE_SDK_REQUIRE_SNAPSHOT=1 packaging/check-platform.sh
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check -p luwe-sdk-controls --features localization
+      - name: Test workspace under a virtual display
+        run: xvfb-run -a env LUWE_SDK_REQUIRE_DISPLAY=1 cargo test --workspace
+
+  package:
+    # GitHub-hosted runner; the job itself runs on the declared Arch baseline.
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel-20261213.0.638843
+    steps:
+      - name: Configure the declared Arch Linux Archive snapshot
+        run: |
+          printf 'Server = https://archive.archlinux.org/repos/2026/12/13/$repo/os/$arch\n' \
+            > /etc/pacman.d/mirrorlist
+          sed -i '/^\[options\]/a DisableDownloadTimeout' /etc/pacman.conf
+          pacman -Sy --noconfirm
+      - name: Install baseline toolchain and packaging tools
+        run: |
+          pacman -S --noconfirm --needed git rust curl python tzdata gnupg libarchive pkgconf xorg-server-xvfb xorg-xauth zstd
+      - uses: actions/checkout@v4
+      - name: Create the non-root build user
+        run: |
+          useradd -m -s /bin/bash builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+      - name: Check the supported baseline and toolchain
+        run: runuser -u builder -- env LUWE_SDK_REQUIRE_SNAPSHOT=1 packaging/check-platform.sh
+      - name: Cache pinned source archives
+        uses: actions/cache@v4
+        with:
+          path: .cache/luwe-sdk-data/archives
+          key: luwe-sdk-archives-${{ runner.os }}-icu4x-2.3.0-b1cec62bb76ddd8f1f7f52616997f0f243d5eb9e-icu4x-2.4.0-031d9e89f6a3fd26a14491e090729d46094328fd-cldr-d580253a99baea84-3b1f5d684d29c541
+      - name: Cache pinned datagen builds
+        uses: actions/cache@v4
+        with:
+          path: .cache/luwe-sdk-data/datagen
+          key: luwe-sdk-datagen-${{ runner.os }}-icu4x-2.3.0-b1cec62bb76ddd8f1f7f52616997f0f243d5eb9e-icu4x-2.4.0-031d9e89f6a3fd26a14491e090729d46094328fd
+      - name: Hand the restored cache to the build user
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cache/luwe-sdk-data"
+          chown -R builder:builder "$GITHUB_WORKSPACE/.cache"
+      - name: Fetch pinned CLDR and ICU4X sources
+        timeout-minutes: 15
+        run: |
+          start=$(date +%s)
+          runuser -u builder -- env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh fetch
+          echo "Fetch pinned CLDR and ICU4X sources: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Extract the pinned CLDR trees
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          runuser -u builder -- env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh extract
+          echo "Extract the pinned CLDR trees: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build datagen 2.4.0 (icu@2.4.0)
+        timeout-minutes: 25
+        run: |
+          start=$(date +%s)
+          runuser -u builder -- env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh datagen icu@2.4.0
+          echo "Build datagen 2.4.0 (icu@2.4.0): $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build datagen 2.3.0 (icu@2.3.0)
+        timeout-minutes: 25
+        run: |
+          start=$(date +%s)
+          runuser -u builder -- env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh datagen icu@2.3.0
+          echo "Build datagen 2.3.0 (icu@2.3.0): $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Generate the pinned CLDR blobs
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          runuser -u builder -- env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh blobs
+          echo "Generate the pinned CLDR blobs: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Generate the pinned IANA zone tables
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          runuser -u builder -- env LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" packaging/generate-data.sh tzdb
+          echo "Generate the pinned IANA zone tables: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the ephemeral signing key
+        run: |
+          runuser -u builder -- bash -s <<'EOS'
+          set -euo pipefail
+          gpg --batch --passphrase '' --quick-generate-key \
+            "LUWE SDK CI <ci@luwe.invalid>" rsa2048 sign never
+          fingerprint=$(gpg --list-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
+          printf '%s\n' "$fingerprint" > .signing-fingerprint
+          gpg --export --armor "$fingerprint" > .signing-key.asc
+          EOS
+      - name: Build signed packages and the local repository
+        run: |
+          runuser -u builder -- env \
+            LUWE_SDK_DATA_CACHE="$GITHUB_WORKSPACE/.cache/luwe-sdk-data" \
+            bash -s <<'EOS'
+          set -euo pipefail
+          LUWE_SDK_SIGNING_KEY=$(cat .signing-fingerprint) packaging/build-arch.sh target/arch
+          EOS
+      - name: Verify package identity, dependency split, data and signatures
+        run: |
+          LUWE_SDK_VERIFY_KEY=".signing-key.asc" \
+            LUWE_SDK_REQUIRE_SIGNATURES=1 packaging/verify-packages.sh target/arch
+          LUWE_SDK_VERIFY_KEY=".signing-key.asc" packaging/verify-packages.sh --self-test target/arch
+      - name: Trust the SDK repository and install the localization packages
+        run: |
+          pacman-key --init
+          pacman-key --add .signing-key.asc
+          fingerprint=$(cat .signing-fingerprint)
+          pacman-key --lsign-key "$fingerprint"
+          cat >>/etc/pacman.conf <<EOF
+          [luwe-sdk]
+          SigLevel = Required DatabaseRequired
+          Server = file://$GITHUB_WORKSPACE/target/arch
+          EOF
+          pacman -Syy --noconfirm
+          pacman -S --noconfirm --needed luwe-sdk-locale-runtime luwe-sdk-locale-dev
+          if pacman -Q gtk4 >/dev/null 2>&1; then
+            echo "localization packages must not pull in GTK" >&2
+            exit 1
+          fi
+      - name: Build and run the headless consumer offline
+        run: |
+          runuser -u builder -- bash -s <<'EOS'
+          set -euo pipefail
+          cd examples/headless_consumer
+          cargo build --offline
+          ./target/debug/luwe-sdk-headless-consumer
+          EOS
+      - name: Install GTK and the controls packages
+        run: |
+          pacman -S --noconfirm --needed gtk4 xorg-server-xvfb xorg-xauth
+          pacman -S --noconfirm --needed luwe-sdk-controls-runtime luwe-sdk-controls-dev
+      - name: Build and run the graphical consumer offline
+        run: |
+          runuser -u builder -- bash -s <<'EOS'
+          set -euo pipefail
+          cd examples/graphical_consumer
+          cargo build --offline
+          xvfb-run -a ./target/debug/luwe-sdk-graphical-consumer --self-check
+          EOS
+      - name: Verify documented failure paths
+        run: packaging/verify-failure-paths.sh target/arch

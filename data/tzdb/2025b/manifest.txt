@@ -1,0 +1,4 @@
+luwe-sdk-data 1
+kind tzdb
+version 2025b
+file zones.txt 7fe043c11e535a8db42f11f74740459398ae5f502182aa528f89cde8df2ca686

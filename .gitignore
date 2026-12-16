@@ -1,0 +1,10 @@
+/target/
+/examples/*/target/
+/examples/*/Cargo.lock
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+/packaging/src/
+/packaging/pkg/
+/data/cldr/*/blob
+/.cache/
+data/tzdb/*/zones.txt

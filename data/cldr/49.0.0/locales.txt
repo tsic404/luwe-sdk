@@ -1,0 +1,49 @@
+locale en
+percent %
+currency USD prefix $
+currency EUR prefix €
+currency CNY prefix ¥
+currency GBP prefix £
+end
+locale de
+percent %
+currency EUR suffix €
+currency USD prefix $
+currency CNY prefix ¥
+currency GBP prefix £
+end
+locale fr
+percent %
+currency EUR suffix €
+currency USD prefix $
+currency CNY prefix ¥
+currency GBP prefix £
+end
+locale zh-Hans
+percent %
+currency CNY prefix ¥
+currency USD prefix $
+currency EUR prefix €
+currency GBP prefix £
+end
+locale zh-Hans-CN
+percent %
+currency CNY prefix ¥
+currency USD prefix $
+currency EUR prefix €
+currency GBP prefix £
+end
+locale en-GB
+percent %
+currency GBP prefix £
+currency USD prefix $
+currency EUR prefix €
+currency CNY prefix ¥
+end
+locale de-CH
+percent %
+currency CHF suffix CHF
+currency USD prefix $
+currency EUR prefix €
+currency CNY prefix ¥
+end

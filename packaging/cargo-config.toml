@@ -1,0 +1,5 @@
+[source.crates-io]
+replace-with = "luwe-sdk-local"
+
+[source.luwe-sdk-local]
+directory = "/usr/share/luwe-sdk/cargo/vendor"

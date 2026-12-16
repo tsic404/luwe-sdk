@@ -1,0 +1,12 @@
+[package]
+name = "luwe-sdk-graphical-consumer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+publish = false
+
+[workspace]
+
+[dependencies]
+luwe-sdk-controls = "0.1.0"
+gtk4 = "0.10"

@@ -1,0 +1,18 @@
+[package]
+name = "luwe-sdk-controls"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+repository = "https://github.com/tsic404/luwe-sdk"
+description = "GTK 4 controls and Fluent 2 presentation semantics for LUWE applications"
+
+[dependencies]
+gtk4 = "0.10"
+
+[features]
+default = []
+localization = ["dep:luwe-sdk-locale"]
+
+[dependencies.luwe-sdk-locale]
+version = "0.1.0"
+optional = true
