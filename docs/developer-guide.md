@@ -14,6 +14,12 @@
 | `crates/luwe-sdk-locale/src/version.rs` | `Library::version()` metadata (C-38). |
 | `crates/luwe-sdk-controls/src/model.rs` | Host-owned control models, availability/business status, display tokens and accessibility preferences (M-7, C-26–C-31, C-58). |
 | `crates/luwe-sdk-controls/src/view.rs` | `Control::bind`, `View::update`, `View::user_events`, GTK 4 widget rendering, revision checks and event revision capture (M-7, C-32). |
+| `crates/luwe-sdk-controls/src/extended_model.rs` | Extended models and events: `FieldStatus`, `TextareaModel`, `CheckboxModel`, `SliderModel`, `CollectionViewModel`, `FieldStateModel`, `ExtendedControlModel` and `ExtendedUserEvent`; validation, selection and step rules (C-45–C-48). |
+| `crates/luwe-sdk-controls/src/extended_view.rs` | `Control::bind_extended`, `ExtendedView::update`, `ExtendedEventStream`, extended GTK 4 rendering, focus/keyboard handling and event capture (C-45–C-49). |
+| `crates/luwe-sdk-controls/src/password.rs` | Dedicated secret-input binding (`PasswordBinding`), `PasswordModel`, `PasswordState`, `PasswordSubmission`, `PasswordError`, and exclusive `SecretValue` (C-47). |
+| `crates/luwe-sdk-controls/examples/controls_showcase.rs` | Runnable GTK 4 showcase and capture entry for the Controls, Shell, Settings, Files, 200% Drawer and conflict-dialog samples; renders the 35-image theme/RTL/scale/reduced-motion matrix. |
+| `crates/luwe-sdk-controls/examples/controls_showcase/fixtures/` | Host-owned composition fixtures. They own state, action targets, availability reasons, focus return and readback for the N1–N10, C1, I4 and L2 scenarios. |
+| `crates/luwe-sdk-controls/tests/showcase_display.rs` | Display-backed composition tests driving real X pointer and keyboard input for Shell, Settings and Files (N2–N10, L2, 200% narrow Drawer and dialog). |
 | `data/` | Released versioned CLDR/tzdb data packs and manifests (M-10). |
 | `packaging/` | Arch `PKGBUILD`, `makepkg` build script, signed repository, baseline/platform checks and package verification. |
 | `examples/` | Independent headless and graphical consumers used for offline install checks. |
@@ -35,6 +41,10 @@
   `CatalogInvalid`, `DuplicateMessageId`, `PluralBranchMissing`,
   `DataVersionUnavailable`, `InvalidTimeZone`, `InvalidInstant`,
   `ResourceUnavailable`. Diagnostics never echo argument values.
+- The extended entry reuses `ErrorCode` without adding variants; the dedicated
+  `password` binding uses its own `PasswordErrorCode`
+  (`InvalidArgument`, `SecureInputUnavailable`) so the original error enum
+  stays exhaustive for existing consumers.
 - Control models require non-empty control/action identifiers; a negative
   initial revision or a non-increasing update returns `InvalidArgument` and
   leaves the bound model, revision and rendered widgets unchanged.
@@ -111,8 +121,20 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
 ## Controls and accessibility
 
 - `Theme::{Light, Dark, HighContrast}` maps to semantic CSS classes following
-  the Fluent 2 mapping colors; high contrast uses GTK system colors and a
-  thicker focus outline.
+  the 26H2 shared tokens (`controls-1.1.md`): light frame `#F3F5FB`, content
+  `#F8F9FC`, card/popup `#FFFFFF`, subtle border `#D7DCE8`, text `#1B1B1F` /
+  secondary `#5D6470`; dark frame `#1C1D20`, content `#202124`, card/popup
+  `#2B2D31`, border `#4A4D54`, text `#F5F5F5` / secondary `#C4C7CC`; high
+  contrast uses GTK system colors. Control roots are transparent so the host
+  owns the frame/content/card surfaces; buttons, inputs, lists, selections and
+  message bars style themselves with `radius.control` 8, `radius.surface` 12,
+  48px target heights, a distinct focus ring and `state.selected` (`#E8F1FF` /
+  `#303F52`, or system `Highlight`/`HighlightText` in high contrast).
+- Labels wrap at word or character boundaries and buttons wrap instead of
+  ellipsizing; checkboxes wrap their label through a child label so long names
+  stay readable at 200% text. RTL mirrors layout order and the slider track
+  while literal paths and file names keep their own order. The
+  `luwe-reduced-motion` class disables transitions and animations.
 - `AccessibilityPreferences::reduced_motion` disables CSS transitions and
   animations; model direction maps to GTK RTL/LTR text direction.
 - Controls expose accessible labels, descriptions, disabled/checked states and
@@ -131,6 +153,146 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
 - The SDK never calls settings, devices, authorization or session backends and
   never changes host-confirmed values.
 
+## Extended controls (C-45–C-49)
+
+- **Compatibility (C-45).** `Control::bind`, `View`, `ControlModel` and
+  `UserEventKind` keep their original fields, exhaustive enum branches and
+  event semantics. New controls use `Control::bind_extended(model, tokens,
+  accessibility, model_revision)` and `ExtendedView::update(...)`;
+  `ExtendedControlModel::Existing` wraps any original model and forwards its
+  original `UserEventKind` inside `ExtendedUserEventKind::Existing`.
+  `ExtendedView::user_events()` returns `ExtendedEventStream`; every event
+  carries the triggering revision, control ID, action ID and payload.
+  Non-negative revisions must increase strictly per view; invalid updates are
+  rejected atomically and leave the previous model, focus, candidate, revision
+  and queued events unchanged.
+- **Field status (C-46).** `FieldStatus::{Idle, Checking { text }, Invalid {
+  reason, correction }, Validated { text }}` drives staging feedback for
+  `TextareaModel`, `CheckboxModel`, `SliderModel` and `FieldStateModel`.
+  `Checking` freezes candidate edits and moves focus to the status heading when
+  the previous focus is lost; `Invalid` keeps the host reason alongside the
+  edit surface; `Validated` is host feedback, not an applied or submitted
+  result. `FieldStateModel` wraps an original single-line `Field` with a
+  `FieldStatus` and keeps `FieldEditRequested`.
+- **Textarea (I4).** `TextareaModel` uses LF line endings, normalizes pasted
+  CRLF/CR to LF before validation, and enforces `max_bytes` as a UTF-8 byte
+  limit. NUL or oversized edits are rejected as a whole: the previous candidate
+  and focus stay in place, an inline explanation is shown, and no event is
+  emitted until a later valid edit clears it. `Enter` inserts a newline; `Tab`
+  leaves the field (`accepts_tab(false)`); Clear is reachable only while
+  editable and non-empty and returns focus to the input. Valid changes emit
+  one `TextEditRequested { value }`, with no business submission.
+- **Checkbox (C1).** `CheckboxModel` toggles its candidate on Space, pointer
+  click or assistive activation and emits `CheckRequested { desired }`.
+  Auto-repeat while Space is held is suppressed; explicit apply is a separate
+  `Button`/`Activated` action. GTK exposes checkbox role, checked state and
+  disabled/read-only reasons.
+- **Slider (N1).** `SliderModel` separates `actual` from `candidate`; keys move
+  by `step` (Up/Down) or toward the maximum/minimum end (Left/Right, mirrored
+  for RTL), and Home/End jump to the bounds. Pointer release clamps and snaps
+  to the nearest step with ties choosing the larger value. Changing the value
+  emits `SliderValueRequested { value }`; repeated boundary actions and
+  unavailable states emit nothing. `actual` stays independently readable.
+- **Collection view (L2, C-48).** `CollectionViewModel` supports `Single` /
+  `Multiple` selection and `List` / `Grid` views, with focus separate from the
+  host-owned `selected_item_ids`. Arrow keys only move focus and skip disabled
+  items; Space toggles the focused item in multiple mode and selects it in
+  single mode; plain click replaces selection; Ctrl+click toggles in multiple
+  mode. Selection changes wait for the host snapshot before rendering selected
+  state, preserve surviving IDs across view/sort changes, drop IDs that leave
+  the result, and emit `CollectionSelectionRequested { selected_item_ids,
+  item_id }`. Menus emit `CollectionMenuRequested { origin, target }` with
+  selected items for a selected row, a single item for an unselected row, and
+  `Collection` for blank/heading targets; loading, failed and disabled groups
+  render no menu. Selected counts are announced by assistive technology only
+  when the count changes.
+- **Composition boundaries (C-49).** N2–N10 add no SDK composite models; hosts
+  compose the existing `Control` / `ExtendedView` controls with GTK 4 layout
+  and supply every action target, availability reason, status and backend
+  result. Pure presentation, focus movement, menu open/close and Esc produce no
+  business event; explicit activations produce only the defined `Activated` or
+  collection menu events.
+
+### Public API surface
+
+- `Control::bind_extended(model, tokens, accessibility, model_revision) ->
+  Result<ExtendedView>` and `ExtendedView::update(model, tokens,
+  accessibility, model_revision) -> Result<()>` are the extended entry points.
+  They accept `ExtendedControlModel::{Existing, Textarea, Checkbox, Slider,
+  CollectionView, FieldState}`. Revisions must be non-negative and strictly
+  increasing per view; an invalid update leaves the bound model, candidate,
+  focus, revision and queued events unchanged.
+- `ExtendedView::user_events() -> ExtendedEventStream` exposes `recv`,
+  `try_recv` and `recv_timeout`. Each `ExtendedUserEvent` carries
+  `model_revision`, `control_id`, `action_id` and one `ExtendedUserEventKind`:
+  `Existing(UserEventKind)`, `TextEditRequested { value }`,
+  `CheckRequested { desired }`, `SliderValueRequested { value }`,
+  `CollectionSelectionRequested { selected_item_ids, item_id }` or
+  `CollectionMenuRequested { origin, target }`, where `MenuOrigin` is
+  `Item(ItemId)` / `Collection` and `MenuTarget` is `Items(Vec<ItemId>)` /
+  `Collection`. `ExtendedView` also exposes `widget()`, `model()`,
+  `model_revision()` and `destroy()`.
+- Extended models are `TextareaModel`, `CheckboxModel`, `SliderModel`,
+  `CollectionViewModel` and `FieldStateModel`, plus `FieldStatus` and
+  `SelectionMode::{Single, Multiple}`, `ViewMode::{List, Grid}` and
+  `CollectionState::{Ready, Empty, Loading, Failed}`. Collection items use the
+  opaque `ItemId` rather than display names.
+- The dedicated secret entry is `PasswordBinding::bind(model, tokens,
+  accessibility, model_revision, submit_handler)`,
+  `PasswordBinding::update(...)`, `widget()`, `model_revision()` and
+  `destroy()`. `PasswordModel` pairs with `PasswordState`, `PasswordError` and
+  `PasswordErrorCode::{InvalidArgument, SecureInputUnavailable}`. The only
+  secret output is `PasswordSubmission.secret: SecretValue`, which is
+  non-cloneable, redacted in `Debug` and wiped on drop.
+
+### Composition samples and showcase entry
+
+The N2–N10 boundary is implemented as host GTK 4 composition rather than an SDK
+model. `crates/luwe-sdk-controls/examples/controls_showcase.rs` is the runnable
+entry point:
+
+```bash
+cargo run -p luwe-sdk-controls --example controls_showcase -- --list
+cargo run -p luwe-sdk-controls --example controls_showcase -- \
+  --scenario files --theme dark --direction rtl --text-scale 200 --viewport narrow
+xvfb-run -a -s '-screen 0 1280x1024x24' cargo run -p luwe-sdk-controls \
+  --example controls_showcase -- --capture ./target/showcase
+```
+
+`--scenario` selects `controls`, `shell`, `settings`, `files`, `files-drawer`
+or `files-dialog`; `--theme`, `--direction`, `--text-scale`, `--viewport`,
+`--reduced-motion` and `--long-text` open that scenario interactively.
+`--capture` writes the 35-image matrix (light, dark, high contrast, LTR, RTL,
+long text, 200% text in a 360x640 viewport, reduced motion, the 200% Drawer and
+the conflict dialog) into the chosen directory. The Controls fixture covers
+I4, C1, N1, L2, `FieldStateModel` and the B-family rows; Shell covers N6–N9,
+progress, status, toast and quick switch; Settings covers categories, N1
+slider, explicit apply and host readback/failure/retry; Files covers N2–N5,
+N10, the 200% narrow Drawer and the conflict dialog. The shared fixtures live
+in `examples/controls_showcase/fixtures/` and are also imported by
+`tests/showcase_display.rs`, whose `showcase_composition_scenarios` drives real
+X pointer and keyboard input (via `xdotool`) to assert focus entry/return,
+modal trapping, zero-event boundaries and the 360x640 200% Drawer.
+
+### Dedicated secret-input binding (C-47)
+
+`PasswordBinding::bind(model, tokens, accessibility, model_revision,
+submit_handler)` and `PasswordBinding::update(...)` are separate from
+`ExtendedView`. `PasswordModel` contains only `field_id`, `submit_action_id`,
+`name`, optional `help` and `PasswordState::{Editable, Checking { text }, Error
+{ reason }, ReadOnly { reason }, Disabled { reason }}`. It has no event stream,
+no secret field and no readback API; the only output is the synchronous submit
+handler's `PasswordSubmission { view_id, field_id, submit_action_id,
+model_revision, secret }`. `SecretValue` is exclusive (not `Clone`/`Copy` or
+serializable), its `Debug` output is redacted, and its storage is wiped on
+drop and on clear/replace. Invalid models or revisions return
+`PasswordErrorCode::InvalidArgument`; missing protected-input capability
+returns `PasswordErrorCode::SecureInputUnavailable`. Inputs over 4096 UTF-8
+bytes or containing NUL/line-break/control characters are rejected as whole
+edits without leaking values; the widget disables peek, undo and
+copy/cut/navigation shortcuts, exposes no accessible value/mask/length, and
+closes the submitted revision until a higher revision reopens it.
+
 ## Frozen clause to test map
 
 | Clause / TC | Tests (`crates/luwe-sdk-locale/src/tests/`, `crates/luwe-sdk-controls/`) |
@@ -143,6 +305,13 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
 | AC-59 / TC-tech-59 MF2 syntax/version and data compatibility | `catalogs::rejects_malformed_catalogs_at_load`, `data_versions::reports_library_and_installed_data_versions`, `data_versions::keeps_published_data_versions_immutable` |
 | AC-55 / TC-tech-55 exact decimal plural operands | `context_format::selects_plural_categories_from_exact_decimal_operands` |
 | AC-60 / TC-tech-60 immutable data versions, tamper detection, fixed root, rules differ | `data_versions::rejects_tampered_manifest_content_and_digest`, `data_versions::keeps_published_data_versions_immutable`, `data_versions::keeps_tzdb_versions_distinct_while_both_installed`, `data_versions::ignores_host_time_zone_and_current_directory` |
+| AC-65 / TC-tech-65 extended validation, atomic revisions, source compatibility | controls `src/tests.rs` (`extended_bind_rejects_negative_revision_and_incomplete_models`, `extended_updates_reject_non_increasing_revisions_and_invalid_models_atomically`, `rejects_equal_or_decreasing_revision_and_keeps_state`, `rejects_negative_initial_revision_without_a_view`, `existing_models_wrap_old_events_and_keep_legacy_enums_exhaustive`), `tests/extended_display.rs` (`legacy_and_existing_scenario`) |
+| AC-66 / TC-tech-66 Textarea byte boundaries, CRLF normalization, status staging, FieldStateModel | controls `src/tests.rs` (`textarea_normalizes_line_endings_and_enforces_utf8_byte_limit`, `extended_updates_reject_non_increasing_revisions_and_invalid_models_atomically`), `tests/extended_display.rs` (`textarea_scenario`) |
+| AC-67 / TC-tech-67 Checkbox candidate and explicit apply | `tests/extended_display.rs` (`checkbox_scenario`); `src/tests.rs` (`emits_one_event_with_bound_revision_and_ignores_disabled_actions`) |
+| AC-68 / TC-tech-68 Slider range, step, pointer and RTL | `src/tests.rs` (`slider_step_pointer_and_validation_rules`), `tests/extended_display.rs` (`slider_scenario`) |
+| AC-69 / TC-tech-69 Collection selection, sorting, view switching, menu targets and counts | `src/tests.rs` (`collection_selection_focus_navigation_and_menu_rules`), `tests/extended_display.rs` (`collection_scenario`) |
+| AC-70 / TC-tech-70 N2–N10 composition boundaries, focus return and zero events | `tests/extended_display.rs` (`combination_scenario`: N2 tabs, N3 breadcrumb, N4 menu/popover, N5 popover focus escape, N10 confirmation focus trap/restore); `tests/showcase_display.rs` (`showcase_composition_scenarios`: Shell N6–N9, Settings readback, Files wide/narrow N2–N5/N10/L2 and 360x640 200% Drawer) |
+| AC-71 / TC-tech-71 dedicated password entry, capability errors, exclusive SecretValue and no secret readback | controls `src/password.rs` tests (`rejects_negative_revision_and_incomplete_models`, `test_capability_flag_forces_unavailability`, `capability_loss_discards_the_candidate_without_advancing_revision`, `secret_value_is_redacted_and_borrows_bytes`, `wiping_clears_the_whole_allocated_buffer`, `secret_input_boundaries_reject_whole_edits`, `rejection_blocks_submit_until_a_valid_change_or_clear`, `clearing_candidate_keeps_host_error_reason_and_submission_closes_revision`, `accepted_update_discards_the_candidate_and_invalid_update_preserves_it`, `descriptions_never_include_the_candidate_and_replacement_zeroes_the_tail`, `view_ids_are_never_reused`), `tests/extended_display.rs` (`password_scenario`) |
 
 Localization integration is optional: `cargo check -p luwe-sdk-controls
 --features localization` verifies the optional dependency and

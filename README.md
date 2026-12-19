@@ -17,10 +17,14 @@ times. The controls and the formatting library can be used separately.
   graphical stack.
 - `luwe-sdk-controls` — GTK 4 controls crate. Presents Fluent 2 semantic
   controls (`NavigationGroup`, `Button`, `SelectionList`, `Switch`, `Field`,
-  `MessageBar`, `ConfirmationDialog`) for host-owned models, follows theme,
-  reduced-motion, text direction and accessibility preferences, and returns
-  user events carrying the bound `model_revision`. The `localization` Cargo
-  feature optionally adds `luwe-sdk-locale`; it is off by default.
+  `MessageBar`, `ConfirmationDialog`) for host-owned models, plus the extended
+  controls (`Textarea`, `Checkbox`, `Slider`, `CollectionView`,
+  `FieldStateModel`) through `Control::bind_extended` / `ExtendedView`, and a
+  dedicated secret-input binding whose only output is an exclusive `SecretValue`
+  handed to the host submit handler. Controls follow theme, reduced-motion,
+  text direction and accessibility preferences, and return user events carrying
+  the bound `model_revision`. The `localization` Cargo feature optionally adds
+  `luwe-sdk-locale`; it is off by default.
 
 Both crates expose Rust APIs only. There is no C ABI or stable shared-library
 ABI.
@@ -89,11 +93,32 @@ skips unless `LUWE_SDK_REQUIRE_DISPLAY=1` is set:
 xvfb-run -a env LUWE_SDK_REQUIRE_DISPLAY=1 cargo test --workspace
 ```
 
+The controls crate ships a runnable showcase and reproducible capture matrix
+for the Controls, Shell, Settings and Files composition samples:
+
+```bash
+cargo run -p luwe-sdk-controls --example controls_showcase -- --help
+cargo run -p luwe-sdk-controls --example controls_showcase -- \
+  --scenario files --theme dark --direction rtl --text-scale 200 --viewport narrow
+xvfb-run -a cargo run -p luwe-sdk-controls --example controls_showcase -- \
+  --capture ./controls-captures
+```
+
+`--capture` renders 35 PNG files covering light, dark, high contrast, LTR, RTL,
+long text, 200% text in a 360x640 viewport, reduced motion, the 200% Drawer and
+the conflict dialog. The display-backed composition tests
+(`tests/display.rs`, `tests/extended_display.rs`, `tests/showcase_display.rs`)
+also need `xdotool` to drive real X pointer and keyboard input.
+
 ## Consumers and packaging
 
 - `examples/headless_consumer` uses only `luwe-sdk-locale`.
 - `examples/graphical_consumer` uses `luwe-sdk-controls`; run it normally for an
   interactive window or with `--self-check` for a display-backed smoke check.
+- `crates/luwe-sdk-controls/examples/controls_showcase.rs` renders the
+  shared-control and host-composition samples (Controls, Shell, Settings,
+  Files, the 200% Drawer and the conflict dialog) interactively or as a PNG
+  capture matrix.
 - `packaging/build-arch.sh` builds the Arch packages (`PKGBUILD` + `makepkg`)
   for the shared Cargo directory source, the localization library and the
   GTK 4 controls library; it writes `SHA256SUMS`, signs packages and the
@@ -114,19 +139,21 @@ See `docs/developer-guide.md`, `docs/catalog-format.md` and
 
 Authoritative behavior lives in the project design repository
 (`tsic/lume-design`, path `luwe-sdk/`), frozen for this implementation at
-`140b2afd027926121e71e8e3321e91db3fa4eadc`:
+`ad0406bf0789212e6952095a7f1b6a2ef3af84c2`:
 
 - `01-scope.md` — position, goals, scope, forbidden behavior.
 - `adr/ADR-002.md` — Rust / GTK 4 / ICU4X, MF2 2.0 catalogs, Arch
   `.pkg.tar.zst` dev/runtime split and signed repository, data updates.
-- `design/contracts.md` C-32–C-39, `design/modules.md` M-7–M-10,
-  `design/fluent-2.md` C-27–C-31.
-- `usage/scenarios.md` SCN-12/13, `verification/criteria.md` AC-54–AC-60 /
-  TC-tech-54–TC-tech-60, `verification/uat.md`.
+- `design/contracts.md` C-32–C-39 and C-45–C-49, `design/modules.md` M-7–M-10,
+  `design/fluent-2.md` C-27–C-31, `design/controls-1.1.md` (v1.1,
+  `7969cef`), `design/secure-text.md`.
+- `usage/scenarios.md` SCN-12/13, `verification/criteria.md` AC-54–AC-71 /
+  TC-tech-54–TC-tech-71, `verification/uat.md`.
 
 ## Status
 
-Implemented on branch `multica/TSI-5238`; see the PR and
+Implemented on branch `multica/TSI-5394`, extending the localization and
+control baseline from `multica/TSI-5238`; see the PR and
 `docs/developer-guide.md` for clause-to-test mapping and remaining release
 prerequisites. ADR-002 selects ICU4X as the localization engine and the
 migration is implemented: CLDR blobs are generated at build/package time from
