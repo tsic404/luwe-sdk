@@ -130,6 +130,12 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
   message bars style themselves with `radius.control` 8, `radius.surface` 12,
   48px target heights, a distinct focus ring and `state.selected` (`#E8F1FF` /
   `#303F52`, or system `Highlight`/`HighlightText` in high contrast).
+- `Switch` keeps the 48×48 target box and draws a centered 40×20 track with a
+  10px radius and a 14×14 knob inset 3px at the leading (off) or trailing (on)
+  end. Light and dark use `surface.card`/`border.subtle`/`text.secondary` when
+  off and `accent.action`/`action.foreground` when on; high contrast uses the
+  GTK system Canvas/CanvasText and Highlight/HighlightText roles. RTL mirrors
+  the knob direction and row order.
 - Labels wrap at word or character boundaries and buttons wrap instead of
   ellipsizing; checkboxes wrap their label through a child label so long names
   stay readable at 200% text. RTL mirrors layout order and the slider track

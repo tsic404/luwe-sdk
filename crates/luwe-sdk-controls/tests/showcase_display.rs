@@ -629,10 +629,10 @@ fn shell_composition_scenario() {
         fixture.quiet_toggle_count == 1
     }));
     assert!(fixture.quiet.checked);
-    assert!(contains_label(
-        fixture.quiet_view.widget(),
-        "Quiet mode: On"
-    ));
+    let quiet = button_named(fixture.quiet_view.widget(), "focus:action:quiet.toggle");
+    assert!(quiet.has_css_class("luwe-on"));
+    assert!(contains_label(fixture.quiet_view.widget(), "Quiet mode"));
+    assert!(contains_label(fixture.quiet_view.widget(), "On"));
 
     window.destroy();
     pump_short();

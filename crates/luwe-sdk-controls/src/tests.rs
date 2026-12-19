@@ -980,3 +980,131 @@ fn collection_grid_navigation_skips_fully_disabled_rows() {
         None
     );
 }
+
+#[test]
+fn switch_state_label_follows_checked_state() {
+    use crate::view::switch_state_label;
+
+    assert_eq!(switch_state_label(false), "Off");
+    assert_eq!(switch_state_label(true), "On");
+}
+
+#[test]
+fn switch_knob_moves_to_the_expected_track_end() {
+    use crate::view::{switch_knob_end, switch_knob_offset, SwitchKnobEnd};
+
+    let cases = [
+        (Direction::Ltr, false, SwitchKnobEnd::Start, 0.0),
+        (Direction::Ltr, true, SwitchKnobEnd::End, 20.0),
+        (Direction::Rtl, false, SwitchKnobEnd::End, 20.0),
+        (Direction::Rtl, true, SwitchKnobEnd::Start, 0.0),
+    ];
+    for (direction, checked, expected_end, expected_offset) in cases {
+        assert_eq!(
+            switch_knob_end(direction, checked),
+            expected_end,
+            "{direction:?}/{checked} knob end"
+        );
+        assert_eq!(
+            switch_knob_offset(direction, checked),
+            expected_offset,
+            "{direction:?}/{checked} knob offset"
+        );
+    }
+}
+
+#[test]
+fn switch_palette_selects_26h2_tokens_for_theme_and_state() {
+    use crate::view::{switch_palette, SwitchColor, SwitchPalette};
+
+    let token = SwitchColor::Token;
+    let system = SwitchColor::System;
+    let cases = [
+        (
+            Theme::Light,
+            false,
+            SwitchPalette {
+                border: token([0xD7, 0xDC, 0xE8]),
+                track: token([0xFF, 0xFF, 0xFF]),
+                knob: token([0x5D, 0x64, 0x70]),
+            },
+        ),
+        (
+            Theme::Light,
+            true,
+            SwitchPalette {
+                border: token([0x00, 0x67, 0xC0]),
+                track: token([0x00, 0x67, 0xC0]),
+                knob: token([0xFF, 0xFF, 0xFF]),
+            },
+        ),
+        (
+            Theme::Dark,
+            false,
+            SwitchPalette {
+                border: token([0x4A, 0x4D, 0x54]),
+                track: token([0x2B, 0x2D, 0x31]),
+                knob: token([0xC4, 0xC7, 0xCC]),
+            },
+        ),
+        (
+            Theme::Dark,
+            true,
+            SwitchPalette {
+                border: token([0x8A, 0xB4, 0xF8]),
+                track: token([0x8A, 0xB4, 0xF8]),
+                knob: token([0x14, 0x24, 0x3A]),
+            },
+        ),
+        (
+            Theme::HighContrast,
+            false,
+            SwitchPalette {
+                border: system(crate::view::SystemColor::CanvasText),
+                track: system(crate::view::SystemColor::Canvas),
+                knob: system(crate::view::SystemColor::CanvasText),
+            },
+        ),
+        (
+            Theme::HighContrast,
+            true,
+            SwitchPalette {
+                border: system(crate::view::SystemColor::Highlight),
+                track: system(crate::view::SystemColor::Highlight),
+                knob: system(crate::view::SystemColor::HighlightText),
+            },
+        ),
+    ];
+    for (theme, checked, expected) in cases {
+        assert_eq!(
+            switch_palette(theme, checked),
+            expected,
+            "{theme:?}/{checked} switch palette"
+        );
+    }
+}
+
+#[test]
+fn switch_css_emits_palette_for_every_theme_and_state() {
+    let css = crate::view::switch_css();
+    let expected_snippets = [
+        ".luwe-light .luwe-switch-track {\n  border-color: #D7DCE8;\n  background-color: #FFFFFF;\n}",
+        ".luwe-light .luwe-switch-knob {\n  background-color: #5D6470;\n}",
+        ".luwe-light .luwe-on .luwe-switch-track {\n  border-color: #0067C0;\n  background-color: #0067C0;\n}",
+        ".luwe-light .luwe-on .luwe-switch-knob {\n  background-color: #FFFFFF;\n}",
+        ".luwe-dark .luwe-switch-track {\n  border-color: #4A4D54;\n  background-color: #2B2D31;\n}",
+        ".luwe-dark .luwe-switch-knob {\n  background-color: #C4C7CC;\n}",
+        ".luwe-dark .luwe-on .luwe-switch-track {\n  border-color: #8AB4F8;\n  background-color: #8AB4F8;\n}",
+        ".luwe-dark .luwe-on .luwe-switch-knob {\n  background-color: #14243A;\n}",
+        ".luwe-hc .luwe-switch-track {\n  border-color: @theme_fg_color;\n  background-color: @theme_bg_color;\n}",
+        ".luwe-hc .luwe-switch-knob {\n  background-color: @theme_fg_color;\n}",
+        ".luwe-hc .luwe-on .luwe-switch-track {\n  border-color: @theme_selected_bg_color;\n  background-color: @theme_selected_bg_color;\n}",
+        ".luwe-hc .luwe-on .luwe-switch-knob {\n  background-color: @theme_selected_fg_color;\n}",
+    ];
+    for snippet in expected_snippets {
+        assert!(
+            css.contains(snippet),
+            "switch CSS must emit {snippet:?}, got:\n{css}"
+        );
+    }
+}
