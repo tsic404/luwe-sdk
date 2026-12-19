@@ -5,15 +5,28 @@
 //! bound model revision. It never calls backends or confirms host actions.
 
 mod error;
+mod extended_model;
+mod extended_view;
 mod model;
+mod password;
 mod view;
 
 pub use error::{Error, ErrorCode, Result};
+pub use extended_model::{
+    CheckboxModel, CollectionItem, CollectionState, CollectionViewModel, ExtendedControlModel,
+    ExtendedUserEvent, ExtendedUserEventKind, FieldStateModel, FieldStatus, ItemId, MenuOrigin,
+    MenuTarget, SelectionMode, SliderModel, TextareaModel, ViewMode,
+};
+pub use extended_view::{ExtendedEventStream, ExtendedView};
 pub use model::{
     AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus, Button,
     ConfirmationDialog, ControlId, ControlModel, Direction, DisplayTokens, Field, MessageBar,
     MessageSeverity, NavigationGroup, NavigationItem, SelectionList, SelectionOption, Switch,
     Theme,
+};
+pub use password::{
+    PasswordBinding, PasswordError, PasswordErrorCode, PasswordModel, PasswordState,
+    PasswordSubmission, SecretValue,
 };
 pub use view::{Control, EventStream, UserEvent, UserEventKind, View};
 
