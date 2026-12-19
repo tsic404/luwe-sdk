@@ -146,6 +146,21 @@ impl ViewCore {
     }
 }
 
+/// Internal event sink so the same GTK builders can serve both the original
+/// `View` and an extended view carrying `Existing` models.
+pub(crate) trait EventSink {
+    fn emit_kind(&self, action_id: &ActionId, kind: UserEventKind);
+}
+
+pub(crate) struct ViewEventSink(pub(crate) Arc<Mutex<ViewCore>>);
+
+impl EventSink for ViewEventSink {
+    fn emit_kind(&self, action_id: &ActionId, kind: UserEventKind) {
+        let core = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        core.emit(action_id, kind);
+    }
+}
+
 /// Controls entry point.
 pub struct Control;
 
@@ -170,6 +185,7 @@ impl Control {
         let state = Arc::new(Mutex::new(core));
         let root = GtkBox::new(Orientation::Vertical, 8);
         let modal: ModalRef = Rc::new(RefCell::new(ModalState::default()));
+        let sink: Arc<dyn EventSink> = Arc::new(ViewEventSink(Arc::clone(&state)));
         let initial_dialog = matches!(
             state
                 .lock()
@@ -178,7 +194,7 @@ impl Control {
             ControlModel::ConfirmationDialog(_)
         );
         if !initial_dialog {
-            render(&root, &state, &modal, false);
+            render(&root, &state, &sink, &modal, false);
         }
         // Any view can switch to a confirmation before or after it is mounted,
         // so every view installs the map hook. The weak root keeps the handler
@@ -188,7 +204,18 @@ impl Control {
         let pending = Rc::clone(&modal);
         root.connect_map(move |_| {
             if let Some(root) = mounted.upgrade() {
-                present_dialog(&root, &shared, &pending);
+                let (model, tokens, accessibility) = {
+                    let core = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                    (
+                        core.model.clone(),
+                        core.tokens.clone(),
+                        core.accessibility.clone(),
+                    )
+                };
+                if matches!(model, ControlModel::ConfirmationDialog(_)) {
+                    let sink: Arc<dyn EventSink> = Arc::new(ViewEventSink(Arc::clone(&shared)));
+                    present_dialog(&root, &model, &tokens, &accessibility, &sink, &pending);
+                }
             }
         });
         Ok(View {
@@ -201,7 +228,7 @@ impl Control {
 }
 
 #[derive(Default)]
-struct ModalState {
+pub(crate) struct ModalState {
     window: Option<gtk4::Window>,
     /// Window group that scopes the modal grab to the originating host.
     group: Option<gtk4::WindowGroup>,
@@ -209,10 +236,10 @@ struct ModalState {
     /// Group the host belonged to before the dialog moved it, restored on close.
     original_group: Option<gtk4::WindowGroup>,
     /// Focus key of the control that opened the confirmation (C-31 trigger).
-    trigger_focus: Option<String>,
+    pub(crate) trigger_focus: Option<String>,
 }
 
-type ModalRef = Rc<RefCell<ModalState>>;
+pub(crate) type ModalRef = Rc<RefCell<ModalState>>;
 
 /// A bound control view. Owns its GTK widget tree and user-event stream.
 pub struct View {
@@ -243,12 +270,35 @@ impl View {
                 self.modal.borrow_mut().trigger_focus = focused_key;
             }
             if self.root.is_mapped() {
-                refresh_dialog(&self.root, &self.state, &self.modal);
+                let (model, tokens, accessibility) = {
+                    let core = self.lock();
+                    (
+                        core.model.clone(),
+                        core.tokens.clone(),
+                        core.accessibility.clone(),
+                    )
+                };
+                let sink: Arc<dyn EventSink> = Arc::new(ViewEventSink(Arc::clone(&self.state)));
+                refresh_dialog(
+                    &self.root,
+                    &model,
+                    &tokens,
+                    &accessibility,
+                    &sink,
+                    &self.modal,
+                );
             }
             return Ok(());
         }
         close_dialog(&self.modal);
-        render(&self.root, &self.state, &self.modal, previous_was_dialog);
+        let sink: Arc<dyn EventSink> = Arc::new(ViewEventSink(Arc::clone(&self.state)));
+        render(
+            &self.root,
+            &self.state,
+            &sink,
+            &self.modal,
+            previous_was_dialog,
+        );
         Ok(())
     }
 
@@ -288,25 +338,31 @@ impl Drop for View {
 /// Presents the confirmation in a real modal window that is transient for the
 /// host window and scoped to it, so GTK blocks input to that host's background
 /// without touching other hosts.
-fn present_dialog(root: &GtkBox, state: &Arc<Mutex<ViewCore>>, modal: &ModalRef) {
+pub(crate) fn present_dialog(
+    root: &GtkBox,
+    model: &ControlModel,
+    tokens: &DisplayTokens,
+    accessibility: &AccessibilityPreferences,
+    sink: &Arc<dyn EventSink>,
+    modal: &ModalRef,
+) {
     if modal.borrow().window.is_some() {
         return;
     }
-    refresh_dialog(root, state, modal);
+    refresh_dialog(root, model, tokens, accessibility, sink, modal);
 }
 
-fn refresh_dialog(root: &GtkBox, state: &Arc<Mutex<ViewCore>>, modal: &ModalRef) {
-    let (model, tokens, accessibility, title) = {
-        let core = state.lock().unwrap_or_else(|poison| poison.into_inner());
-        match &core.model {
-            ControlModel::ConfirmationDialog(dialog) => (
-                core.model.clone(),
-                core.tokens.clone(),
-                core.accessibility.clone(),
-                dialog.title.clone(),
-            ),
-            _ => return,
-        }
+pub(crate) fn refresh_dialog(
+    root: &GtkBox,
+    model: &ControlModel,
+    tokens: &DisplayTokens,
+    accessibility: &AccessibilityPreferences,
+    sink: &Arc<dyn EventSink>,
+    modal: &ModalRef,
+) {
+    let title = match model {
+        ControlModel::ConfirmationDialog(dialog) => dialog.title.clone(),
+        _ => return,
     };
     let host = root
         .root()
@@ -349,8 +405,8 @@ fn refresh_dialog(root: &GtkBox, state: &Arc<Mutex<ViewCore>>, modal: &ModalRef)
     // The dialog lives in another window, so it must receive the same
     // presentation policy as the view it was opened from (M-7/C-27, AC-52).
     let content = GtkBox::new(Orientation::Vertical, 0);
-    apply_presentation(&content, &model, &tokens, &accessibility);
-    content.append(&build_content(&model, state));
+    apply_presentation(&content, model, tokens, accessibility);
+    content.append(&build_content(model, sink));
     // GTK 4 does not inherit direction down the tree, so the window carries it
     // too; otherwise the dialog chrome stays LTR in an RTL host (AC-52).
     window.set_direction(content.direction());
@@ -387,7 +443,7 @@ fn focus_first_action(root: &impl IsA<gtk4::Widget>) {
     walk(root.as_ref());
 }
 
-fn close_dialog(modal: &ModalRef) {
+pub(crate) fn close_dialog(modal: &ModalRef) {
     let (window, group, host, original_group) = {
         let mut state = modal.borrow_mut();
         (
@@ -412,13 +468,13 @@ fn close_dialog(modal: &ModalRef) {
     }
 }
 
-const FOCUS_HEADING: &str = "focus:heading";
+pub(crate) const FOCUS_HEADING: &str = "focus:heading";
 
-fn focus_key(role: &str, id: &str) -> String {
+pub(crate) fn focus_key(role: &str, id: &str) -> String {
     format!("focus:{role}:{id}")
 }
 
-fn find_focused_key(root: &GtkBox) -> Option<String> {
+pub(crate) fn find_focused_key(root: &GtkBox) -> Option<String> {
     fn walk(widget: &gtk4::Widget) -> Option<String> {
         if widget.has_focus() {
             let name = widget.widget_name().to_string();
@@ -436,7 +492,7 @@ fn find_focused_key(root: &GtkBox) -> Option<String> {
     walk(root.upcast_ref())
 }
 
-fn find_widget_by_name(root: &GtkBox, name: &str) -> Option<gtk4::Widget> {
+pub(crate) fn find_widget_by_name(root: &GtkBox, name: &str) -> Option<gtk4::Widget> {
     fn walk(widget: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
         if widget.widget_name() == name {
             return Some(widget.clone());
@@ -453,7 +509,7 @@ fn find_widget_by_name(root: &GtkBox, name: &str) -> Option<gtk4::Widget> {
     walk(root.upcast_ref(), name)
 }
 
-fn restore_focus(root: &GtkBox, key: &str) -> bool {
+pub(crate) fn restore_focus(root: &GtkBox, key: &str) -> bool {
     match find_widget_by_name(root, key) {
         Some(widget) if widget.is_sensitive() && widget.is_focusable() => widget.grab_focus(),
         _ => false,
@@ -463,6 +519,7 @@ fn restore_focus(root: &GtkBox, key: &str) -> bool {
 fn render(
     root: &GtkBox,
     state: &Arc<Mutex<ViewCore>>,
+    sink: &Arc<dyn EventSink>,
     modal: &ModalRef,
     previous_was_dialog: bool,
 ) {
@@ -481,7 +538,7 @@ fn render(
         root.remove(&child);
     }
     apply_presentation(root, &model, &tokens, &accessibility);
-    let content = build_content(&model, state);
+    let content = build_content(&model, sink);
     root.append(&content);
     let trigger = if previous_was_dialog {
         modal.borrow_mut().trigger_focus.take()
@@ -515,7 +572,7 @@ fn render(
     });
 }
 
-fn apply_presentation(
+pub(crate) fn apply_presentation(
     root: &GtkBox,
     model: &ControlModel,
     tokens: &DisplayTokens,
@@ -540,7 +597,7 @@ fn apply_presentation(
     root.update_property(&[Property::Label(&name)]);
 }
 
-fn model_accessible_name(model: &ControlModel) -> String {
+pub(crate) fn model_accessible_name(model: &ControlModel) -> String {
     match model {
         ControlModel::NavigationGroup(model) => model.name.clone(),
         ControlModel::Button(model) => model.label.clone(),
@@ -552,37 +609,49 @@ fn model_accessible_name(model: &ControlModel) -> String {
     }
 }
 
-fn build_content(model: &ControlModel, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+pub(crate) fn build_content(model: &ControlModel, sink: &Arc<dyn EventSink>) -> GtkBox {
     match model {
-        ControlModel::NavigationGroup(model) => build_navigation(model, state),
-        ControlModel::Button(model) => build_button(model, state),
-        ControlModel::SelectionList(model) => build_selection(model, state),
-        ControlModel::Switch(model) => build_switch(model, state),
-        ControlModel::Field(model) => build_field(model, state),
-        ControlModel::MessageBar(model) => build_message_bar(model, state),
-        ControlModel::ConfirmationDialog(model) => build_confirmation(model, state),
+        ControlModel::NavigationGroup(model) => build_navigation(model, sink),
+        ControlModel::Button(model) => build_button(model, sink),
+        ControlModel::SelectionList(model) => build_selection(model, sink),
+        ControlModel::Switch(model) => build_switch(model, sink),
+        ControlModel::Field(model) => build_field(model, sink),
+        ControlModel::MessageBar(model) => build_message_bar(model, sink),
+        ControlModel::ConfirmationDialog(model) => build_confirmation(model, sink),
     }
 }
 
-fn emit(state: &Arc<Mutex<ViewCore>>, action: &ActionId, kind: UserEventKind) {
-    let core = state.lock().unwrap_or_else(|poison| poison.into_inner());
-    core.emit(action, kind);
-}
-
-fn text_label(text: &str) -> Label {
+pub(crate) fn text_label(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_natural_wrap_mode(gtk4::NaturalWrapMode::None);
     label.set_xalign(0.0);
     label
 }
 
-fn helper_label(text: &str) -> Label {
+/// Builds a button whose label wraps inside narrow windows and scaled text
+/// instead of being ellipsized, while keeping the GTK `label` property.
+pub(crate) fn wrapped_button(text: &str) -> GtkButton {
+    let button = GtkButton::with_label(text);
+    if let Some(child) = button.child() {
+        if let Ok(label) = child.downcast::<Label>() {
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            label.set_natural_wrap_mode(gtk4::NaturalWrapMode::None);
+            label.set_justify(gtk4::Justification::Center);
+        }
+    }
+    button
+}
+
+pub(crate) fn helper_label(text: &str) -> Label {
     let label = text_label(text);
     label.add_css_class("luwe-secondary");
     label
 }
 
-fn availability_reason(availability: &Availability) -> Option<&str> {
+pub(crate) fn availability_reason(availability: &Availability) -> Option<&str> {
     match availability {
         Availability::Enabled => None,
         Availability::Disabled { reason } | Availability::ReadOnly { reason } => Some(reason),
@@ -591,7 +660,7 @@ fn availability_reason(availability: &Availability) -> Option<&str> {
 
 /// A focusable heading. C-28/C-31 use the group or dialog title as the focus
 /// fallback when the previously focused node is gone.
-fn heading_label(text: &str) -> GtkBox {
+pub(crate) fn heading_label(text: &str) -> GtkBox {
     // GtkLabel cannot take focus in GTK 4; a focusable box that carries the
     // heading text is the smallest container that accepts focus.
     let heading = GtkBox::new(Orientation::Horizontal, 0);
@@ -604,9 +673,9 @@ fn heading_label(text: &str) -> GtkBox {
     heading
 }
 
-fn build_button(model: &crate::model::Button, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_button(model: &crate::model::Button, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
-    let button = GtkButton::with_label(&model.label);
+    let button = wrapped_button(&model.label);
     button.set_widget_name(&focus_key("action", model.action_id.as_str()));
     button.set_sensitive(matches!(model.availability, Availability::Enabled));
     if let Some(reason) = availability_reason(&model.availability) {
@@ -622,18 +691,18 @@ fn build_button(model: &crate::model::Button, state: &Arc<Mutex<ViewCore>>) -> G
         container.append(&helper_label(helper));
     }
     let action = model.action_id.clone();
-    let shared = Arc::clone(state);
+    let shared = Arc::clone(sink);
     button.connect_clicked(move |_| {
-        emit(&shared, &action, UserEventKind::Activated);
+        shared.emit_kind(&action, UserEventKind::Activated);
     });
     container.append(&button);
     container
 }
 
-fn build_switch(model: &Switch, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_switch(model: &Switch, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     let state_text = if model.checked { "On" } else { "Off" };
-    let button = GtkButton::with_label(&format!("{}: {state_text}", model.label));
+    let button = wrapped_button(&format!("{}: {state_text}", model.label));
     button.set_widget_name(&focus_key("action", model.action_id.as_str()));
     button.add_css_class("luwe-switch");
     if model.checked {
@@ -659,15 +728,15 @@ fn build_switch(model: &Switch, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
     }
     let action = model.action_id.clone();
     let desired = !model.checked;
-    let shared = Arc::clone(state);
+    let shared = Arc::clone(sink);
     button.connect_clicked(move |_| {
-        emit(&shared, &action, UserEventKind::SwitchRequested { desired });
+        shared.emit_kind(&action, UserEventKind::SwitchRequested { desired });
     });
     container.append(&button);
     container
 }
 
-fn build_selection(model: &SelectionList, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_selection(model: &SelectionList, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     container.append(&heading_label(&model.name));
     let list = ListBox::new();
@@ -707,13 +776,12 @@ fn build_selection(model: &SelectionList, state: &Arc<Mutex<ViewCore>>) -> GtkBo
         }
     }
     let action = model.action_id.clone();
-    let shared = Arc::clone(state);
+    let shared = Arc::clone(sink);
     list.connect_row_selected(move |_, row| {
         if let Some(row) = row {
             let name = row.widget_name().to_string();
             if let Some(value) = name.strip_prefix("focus:option:") {
-                emit(
-                    &shared,
+                shared.emit_kind(
                     &action,
                     UserEventKind::SelectionRequested {
                         value: value.to_string(),
@@ -732,7 +800,7 @@ fn build_selection(model: &SelectionList, state: &Arc<Mutex<ViewCore>>) -> GtkBo
     container
 }
 
-fn build_field(model: &Field, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_field(model: &Field, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     let mut heading = model.name.clone();
     if let Some(unit) = &model.unit {
@@ -749,10 +817,9 @@ fn build_field(model: &Field, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
             entry.set_text(model.value.as_deref().unwrap_or(""));
             entry.update_property(&[Property::Label(&model.name)]);
             let action = model.action_id.clone();
-            let shared = Arc::clone(state);
+            let shared = Arc::clone(sink);
             entry.connect_activate(move |entry| {
-                emit(
-                    &shared,
+                shared.emit_kind(
                     &action,
                     UserEventKind::FieldEditRequested {
                         value: entry.text().to_string(),
@@ -780,12 +847,15 @@ fn build_field(model: &Field, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
     container
 }
 
-fn build_navigation(model: &NavigationGroup, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_navigation(model: &NavigationGroup, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     container.add_css_class("luwe-navigation");
     container.append(&heading_label(&model.name));
     let list = ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::None);
+    // Pointer activation is handled per row so keyboard activation keeps
+    // using the row's own `activate` signal without a second event on click.
+    list.set_activate_on_single_click(false);
     for item in &model.items {
         let row = gtk4::ListBoxRow::new();
         let row_content = GtkBox::new(Orientation::Horizontal, 4);
@@ -804,17 +874,25 @@ fn build_navigation(model: &NavigationGroup, state: &Arc<Mutex<ViewCore>>) -> Gt
             row.update_property(&[Property::Description(reason)]);
         }
         let action = item.target_id.clone();
-        let shared = Arc::clone(state);
+        let shared = Arc::clone(sink);
         row.connect_activate(move |_| {
-            emit(&shared, &action, UserEventKind::Activated);
+            shared.emit_kind(&action, UserEventKind::Activated);
         });
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        let action = item.target_id.clone();
+        let shared = Arc::clone(sink);
+        click.connect_released(move |_, _, _, _| {
+            shared.emit_kind(&action, UserEventKind::Activated);
+        });
+        row.add_controller(click);
         list.append(&row);
     }
     container.append(&list);
     container
 }
 
-fn build_message_bar(model: &MessageBar, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_message_bar(model: &MessageBar, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     container.add_css_class("luwe-message-bar");
     container.add_css_class(match model.severity {
@@ -826,13 +904,13 @@ fn build_message_bar(model: &MessageBar, state: &Arc<Mutex<ViewCore>>) -> GtkBox
     container.append(&heading_label(&model.status_title));
     container.append(&helper_label(&model.body));
     if let Some(action) = &model.action {
-        container.append(&build_action_button(action, state));
+        container.append(&build_action_button(action, sink));
     }
     container
 }
 
-fn build_action_button(action: &ActionSpec, state: &Arc<Mutex<ViewCore>>) -> GtkButton {
-    let button = GtkButton::with_label(&action.label);
+fn build_action_button(action: &ActionSpec, sink: &Arc<dyn EventSink>) -> GtkButton {
+    let button = wrapped_button(&action.label);
     button.set_widget_name(&focus_key("action", action.id.as_str()));
     button.set_sensitive(matches!(action.availability, Availability::Enabled));
     if action.primary {
@@ -843,14 +921,14 @@ fn build_action_button(action: &ActionSpec, state: &Arc<Mutex<ViewCore>>) -> Gtk
         button.update_property(&[Property::Description(reason)]);
     }
     let id = action.id.clone();
-    let shared = Arc::clone(state);
+    let shared = Arc::clone(sink);
     button.connect_clicked(move |_| {
-        emit(&shared, &id, UserEventKind::Activated);
+        shared.emit_kind(&id, UserEventKind::Activated);
     });
     button
 }
 
-fn build_confirmation(model: &ConfirmationDialog, state: &Arc<Mutex<ViewCore>>) -> GtkBox {
+fn build_confirmation(model: &ConfirmationDialog, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 8);
     container.add_css_class("luwe-dialog");
     // C-31: assistive technology must see a modal dialog, not a generic box,
@@ -873,8 +951,8 @@ fn build_confirmation(model: &ConfirmationDialog, state: &Arc<Mutex<ViewCore>>) 
         Direction::Rtl => TextDirection::Rtl,
     };
     actions.set_direction(direction);
-    let cancel = build_action_button(&model.cancel_action, state);
-    let confirm = build_action_button(&model.confirm_action, state);
+    let cancel = build_action_button(&model.cancel_action, sink);
+    let confirm = build_action_button(&model.confirm_action, sink);
     cancel.set_direction(direction);
     confirm.set_direction(direction);
     if !model.confirm_enabled {
@@ -889,12 +967,12 @@ fn build_confirmation(model: &ConfirmationDialog, state: &Arc<Mutex<ViewCore>>) 
     let controller = EventControllerKey::new();
     controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let cancel_id = model.cancel_action.id.clone();
-    let shared = Arc::clone(state);
+    let shared = Arc::clone(sink);
     let cancel_focus = cancel.clone();
     let confirm_focus = confirm.clone();
     controller.connect_key_pressed(move |_, key, _, modifiers| match key {
         gtk4::gdk::Key::Escape => {
-            emit(&shared, &cancel_id, UserEventKind::Activated);
+            shared.emit_kind(&cancel_id, UserEventKind::Activated);
             gtk4::glib::Propagation::Stop
         }
         gtk4::gdk::Key::Tab | gtk4::gdk::Key::ISO_Left_Tab => {
@@ -931,7 +1009,7 @@ fn build_confirmation(model: &ConfirmationDialog, state: &Arc<Mutex<ViewCore>>) 
     container
 }
 
-fn status_text(status: &BusinessStatus) -> Option<String> {
+pub(crate) fn status_text(status: &BusinessStatus) -> Option<String> {
     match status {
         BusinessStatus::Idle => None,
         BusinessStatus::Loading => Some("Loading\u{2026}".to_string()),
@@ -948,101 +1026,299 @@ const CSS: &str = r#"
   padding: 0;
 }
 .luwe-light {
-  background-color: #F5F6FA;
-  color: #1C2027;
-  padding: 8px;
-  border-radius: 8px;
+  background-color: transparent;
+  color: #1B1B1F;
+  padding: 0;
 }
 .luwe-light button {
   background-color: #FFFFFF;
-  color: #1C2027;
-  border: 1px solid rgba(22, 40, 74, 0.2);
-  border-radius: 4px;
-  padding: 6px 12px;
+  background-image: none;
+  color: #1B1B1F;
+  border: 1px solid #D7DCE8;
+  border-radius: 8px;
+  padding: 10px 14px;
+  min-height: 48px;
+  min-width: 48px;
+}
+.luwe-light button:hover {
+  background-color: #F3F5FB;
+}
+.luwe-light button:active {
+  background-color: #E8F1FF;
 }
 .luwe-light button:focus {
-  border: 2px solid #0F6CBD;
+  border-color: #0067C0;
+  box-shadow: 0 0 0 2px #0067C0;
 }
-.luwe-light .luwe-secondary {
-  color: #555E6B;
-}
-.luwe-light .luwe-current {
-  background-color: #E1E7F2;
-}
-.luwe-light .luwe-warning {
-  background-color: #FFF5D8;
+.luwe-light entry,
+.luwe-light textview {
+  background-color: #FFFFFF;
+  background-image: none;
+  color: #1B1B1F;
+  border: 1px solid #D7DCE8;
+  border-radius: 8px;
+  min-height: 48px;
   padding: 8px;
-  border-radius: 4px;
 }
-.luwe-light .luwe-error {
-  background-color: #FDE7E9;
-  padding: 8px;
-  border-radius: 4px;
+.luwe-light entry:focus,
+.luwe-light textview:focus {
+  border-color: #0067C0;
+  box-shadow: 0 0 0 2px #0067C0;
 }
-.luwe-light .luwe-success {
-  background-color: #E7F1FC;
-  padding: 8px;
-  border-radius: 4px;
+.luwe-light checkbutton {
+  min-height: 48px;
+  padding: 4px 0;
 }
-.luwe-dark {
-  background-color: #262A34;
-  color: #F6F7FA;
+.luwe-light list {
+  background-color: transparent;
+}
+.luwe-light list row {
+  background-color: transparent;
+  color: #1B1B1F;
+  min-height: 48px;
   padding: 8px;
   border-radius: 8px;
 }
+.luwe-light list row:hover {
+  background-color: #F3F5FB;
+}
+.luwe-light list row:selected {
+  background-color: #E8F1FF;
+  color: #1B1B1F;
+}
+.luwe-light .luwe-secondary {
+  color: #5D6470;
+}
+.luwe-light .luwe-current {
+  background-color: #E8F1FF;
+  color: #1B1B1F;
+  border-radius: 8px;
+  padding: 8px;
+}
+.luwe-light .luwe-selected {
+  background-color: #E8F1FF;
+  border: 1px solid #0067C0;
+  border-radius: 8px;
+  padding: 8px;
+  min-height: 48px;
+}
+.luwe-light .luwe-info {
+  background-color: #E8F1FF;
+  padding: 10px;
+  border-radius: 8px;
+}
+.luwe-light .luwe-warning {
+  background-color: #FFF4D6;
+  padding: 10px;
+  border-radius: 8px;
+}
+.luwe-light .luwe-error {
+  background-color: #FFEBED;
+  color: #B3261E;
+  padding: 10px;
+  border-radius: 8px;
+}
+.luwe-light .luwe-error .luwe-secondary {
+  color: #B3261E;
+}
+.luwe-light .luwe-success {
+  background-color: #FFFFFF;
+  color: #087F5B;
+  border: 1px solid #087F5B;
+  padding: 10px;
+  border-radius: 8px;
+}
+.luwe-light .luwe-success .luwe-secondary {
+  color: #087F5B;
+}
+.luwe-dark {
+  background-color: transparent;
+  color: #F5F5F5;
+  padding: 0;
+}
 .luwe-dark button {
-  background-color: #323744;
-  color: #F6F7FA;
-  border: 1px solid rgba(224, 231, 255, 0.27);
-  border-radius: 4px;
-  padding: 6px 12px;
+  background-color: #2B2D31;
+  background-image: none;
+  color: #F5F5F5;
+  border: 1px solid #4A4D54;
+  border-radius: 8px;
+  padding: 10px 14px;
+  min-height: 48px;
+  min-width: 48px;
+}
+.luwe-dark button:hover {
+  background-color: #2F3136;
+}
+.luwe-dark button:active {
+  background-color: #303F52;
 }
 .luwe-dark button:focus {
-  border: 2px solid #78BFFF;
+  border-color: #8AB4F8;
+  box-shadow: 0 0 0 2px #8AB4F8;
+}
+.luwe-dark entry,
+.luwe-dark textview {
+  background-color: #2B2D31;
+  background-image: none;
+  color: #F5F5F5;
+  border: 1px solid #4A4D54;
+  border-radius: 8px;
+  min-height: 48px;
+  padding: 8px;
+}
+.luwe-dark entry:focus,
+.luwe-dark textview:focus {
+  border-color: #8AB4F8;
+  box-shadow: 0 0 0 2px #8AB4F8;
+}
+.luwe-dark checkbutton {
+  min-height: 48px;
+  padding: 4px 0;
+}
+.luwe-dark list {
+  background-color: transparent;
+}
+.luwe-dark list row {
+  background-color: transparent;
+  color: #F5F5F5;
+  min-height: 48px;
+  padding: 8px;
+  border-radius: 8px;
+}
+.luwe-dark list row:hover {
+  background-color: #2F3136;
+}
+.luwe-dark list row:selected {
+  background-color: #303F52;
+  color: #F5F5F5;
 }
 .luwe-dark .luwe-secondary {
-  color: #C5CBD6;
+  color: #C4C7CC;
 }
 .luwe-dark .luwe-current {
-  background-color: #354150;
+  background-color: #303F52;
+  color: #F5F5F5;
+  border-radius: 8px;
+  padding: 8px;
+}
+.luwe-dark .luwe-selected {
+  background-color: #303F52;
+  border: 1px solid #8AB4F8;
+  border-radius: 8px;
+  padding: 8px;
+  min-height: 48px;
+}
+.luwe-dark .luwe-info {
+  background-color: #263B54;
+  padding: 10px;
+  border-radius: 8px;
 }
 .luwe-dark .luwe-warning {
-  background-color: #443B25;
-  padding: 8px;
-  border-radius: 4px;
+  background-color: #4D4024;
+  padding: 10px;
+  border-radius: 8px;
 }
 .luwe-dark .luwe-error {
-  background-color: #4A2A2E;
-  padding: 8px;
-  border-radius: 4px;
+  background-color: #4E2B2F;
+  color: #FFB4AB;
+  padding: 10px;
+  border-radius: 8px;
+}
+.luwe-dark .luwe-error .luwe-secondary {
+  color: #FFB4AB;
 }
 .luwe-dark .luwe-success {
-  background-color: #223B50;
-  padding: 8px;
-  border-radius: 4px;
+  background-color: #2B2D31;
+  color: #8BD5B3;
+  border: 1px solid #8BD5B3;
+  padding: 10px;
+  border-radius: 8px;
+}
+.luwe-dark .luwe-success .luwe-secondary {
+  color: #8BD5B3;
 }
 .luwe-hc {
-  background-color: @theme_bg_color;
+  background-color: transparent;
   color: @theme_fg_color;
-  border: 2px solid @theme_fg_color;
-  padding: 8px;
-  border-radius: 4px;
+  padding: 0;
 }
 .luwe-hc button {
   background-color: @theme_bg_color;
+  background-image: none;
   color: @theme_fg_color;
   border: 2px solid @theme_fg_color;
   border-radius: 2px;
-  padding: 6px 12px;
+  padding: 10px 14px;
+  min-height: 48px;
+  min-width: 48px;
 }
 .luwe-hc button:focus {
   border: 3px solid @theme_fg_color;
+}
+.luwe-hc entry,
+.luwe-hc textview {
+  background-color: @theme_bg_color;
+  background-image: none;
+  color: @theme_fg_color;
+  border: 2px solid @theme_fg_color;
+  border-radius: 2px;
+  min-height: 48px;
+  padding: 8px;
+}
+.luwe-hc entry:focus,
+.luwe-hc textview:focus {
+  border: 3px solid @theme_fg_color;
+}
+.luwe-hc checkbutton {
+  min-height: 48px;
+  padding: 4px 0;
+}
+.luwe-hc list {
+  background-color: transparent;
+}
+.luwe-hc list row {
+  background-color: transparent;
+  color: @theme_fg_color;
+  min-height: 48px;
+  padding: 8px;
+  border: 2px solid transparent;
+}
+.luwe-hc list row:selected {
+  background-color: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
+  border: 2px solid @theme_fg_color;
 }
 .luwe-hc .luwe-secondary {
   color: @theme_fg_color;
 }
 .luwe-hc .luwe-current {
+  background-color: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
   border: 2px solid @theme_fg_color;
+  padding: 8px;
+}
+.luwe-hc .luwe-selected {
+  background-color: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
+  border: 2px solid @theme_fg_color;
+  padding: 8px;
+  min-height: 48px;
+}
+.luwe-hc .luwe-selected .luwe-secondary,
+.luwe-hc .luwe-current .luwe-secondary {
+  color: @theme_selected_fg_color;
+}
+.luwe-hc .luwe-info,
+.luwe-hc .luwe-warning,
+.luwe-hc .luwe-error,
+.luwe-hc .luwe-success {
+  border: 2px solid @theme_fg_color;
+  padding: 10px;
+  border-radius: 2px;
+}
+.luwe-hc .luwe-error .luwe-secondary,
+.luwe-hc .luwe-success .luwe-secondary {
+  color: @theme_fg_color;
 }
 .luwe-reduced-motion {
   transition: none;
@@ -1061,7 +1337,7 @@ const CSS: &str = r#"
 
 static CSS_INSTALLED: Once = Once::new();
 
-fn install_css() {
+pub(crate) fn install_css() {
     CSS_INSTALLED.call_once(|| {
         let Some(display) = gtk4::gdk::Display::default() else {
             return;
