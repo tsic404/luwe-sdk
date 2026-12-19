@@ -7,7 +7,7 @@ repository = "https://github.com/tsic404/luwe-sdk"
 description = "GTK 4 controls and Fluent 2 presentation semantics for LUWE applications"
 
 [dependencies]
-gtk4 = "0.10"
+gtk4 = { version = "0.10", features = ["v4_8"] }
 
 [features]
 default = []
