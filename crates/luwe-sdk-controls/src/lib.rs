@@ -20,9 +20,9 @@ pub use extended_model::{
 pub use extended_view::{ExtendedEventStream, ExtendedView};
 pub use model::{
     AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus, Button,
-    ConfirmationDialog, ControlId, ControlModel, Direction, DisplayTokens, Field, MessageBar,
-    MessageSeverity, NavigationGroup, NavigationItem, SelectionList, SelectionOption, Switch,
-    SwitchStateLabels, Theme,
+    ButtonIcon, ConfirmationDialog, ControlId, ControlModel, Direction, DisplayTokens, Field,
+    MessageBar, MessageSeverity, NavigationGroup, NavigationItem, NavigationItemIcon,
+    SelectionList, SelectionOption, Switch, SwitchStateLabels, Theme,
 };
 pub use password::{
     PasswordBinding, PasswordError, PasswordErrorCode, PasswordModel, PasswordState,

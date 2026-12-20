@@ -2,7 +2,7 @@ use crate::extended_model::*;
 use crate::extended_view::ExtendedViewCore;
 use crate::model::*;
 use crate::view::UserEventKind;
-use crate::view::ViewCore;
+use crate::view::{UserEvent, ViewCore, ViewExtras};
 use crate::ErrorCode;
 use std::sync::mpsc;
 
@@ -54,7 +54,7 @@ fn rejects_negative_initial_revision_without_a_view() {
         AccessibilityPreferences::default(),
         -1,
         sender,
-        None,
+        ViewExtras::None,
     )
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -69,7 +69,7 @@ fn rejects_equal_or_decreasing_revision_and_keeps_state() {
         AccessibilityPreferences::default(),
         10,
         sender,
-        None,
+        ViewExtras::None,
     )
     .unwrap();
     let error = core
@@ -83,7 +83,7 @@ fn rejects_equal_or_decreasing_revision_and_keeps_state() {
             DisplayTokens::default(),
             AccessibilityPreferences::default(),
             10,
-            None,
+            ViewExtras::None,
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -98,7 +98,7 @@ fn rejects_equal_or_decreasing_revision_and_keeps_state() {
             DisplayTokens::default(),
             AccessibilityPreferences::default(),
             9,
-            None,
+            ViewExtras::None,
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -121,7 +121,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         AccessibilityPreferences::default(),
         10,
         sender,
-        None,
+        ViewExtras::None,
     )
     .unwrap();
     let action = ActionId::new("save.action");
@@ -131,7 +131,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         DisplayTokens::default(),
         AccessibilityPreferences::default(),
         11,
-        None,
+        ViewExtras::None,
     )
     .unwrap();
     let event = receiver.try_recv().unwrap();
@@ -154,7 +154,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         AccessibilityPreferences::default(),
         1,
         sender,
-        None,
+        ViewExtras::None,
     )
     .unwrap();
     core.emit(&action, crate::view::UserEventKind::Activated);
@@ -172,7 +172,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         AccessibilityPreferences::default(),
         1,
         sender,
-        None,
+        ViewExtras::None,
     )
     .unwrap();
     core.emit(&action, crate::view::UserEventKind::Activated);
@@ -1058,7 +1058,7 @@ fn switch_bind_and_update_validate_label_pairs_atomically() {
             AccessibilityPreferences::default(),
             0,
             sender.clone(),
-            Some(labels.clone()),
+            ViewExtras::SwitchLabels(Some(labels.clone())),
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -1072,7 +1072,7 @@ fn switch_bind_and_update_validate_label_pairs_atomically() {
         AccessibilityPreferences::default(),
         10,
         sender,
-        Some(chinese_labels()),
+        ViewExtras::SwitchLabels(Some(chinese_labels())),
     )
     .expect("valid label pair binds");
     assert_eq!(core.revision(), 10);
@@ -1094,7 +1094,7 @@ fn switch_bind_and_update_validate_label_pairs_atomically() {
                 DisplayTokens::default(),
                 AccessibilityPreferences::default(),
                 11,
-                Some(labels),
+                ViewExtras::SwitchLabels(Some(labels)),
             )
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -1114,7 +1114,7 @@ fn switch_bind_and_update_validate_label_pairs_atomically() {
         DisplayTokens::default(),
         AccessibilityPreferences::default(),
         11,
-        Some(english_labels()),
+        ViewExtras::SwitchLabels(Some(english_labels())),
     )
     .expect("rejected revision is reusable after correcting the labels");
     assert_eq!(core.revision(), 11);
@@ -1300,7 +1300,7 @@ fn switch_status_copy_is_independent_of_state_labels() {
         AccessibilityPreferences::default(),
         10,
         sender,
-        Some(chinese_labels()),
+        ViewExtras::SwitchLabels(Some(chinese_labels())),
     )
     .expect("switch binds with labels");
     assert_eq!(core.visible_switch_label(), Some("关"));
@@ -1314,7 +1314,7 @@ fn switch_status_copy_is_independent_of_state_labels() {
         DisplayTokens::default(),
         AccessibilityPreferences::default(),
         11,
-        Some(chinese_labels()),
+        ViewExtras::SwitchLabels(Some(chinese_labels())),
     )
     .expect("confirmed update applies");
     assert_eq!(core.visible_switch_label(), Some("开"));
@@ -1443,4 +1443,530 @@ fn switch_css_emits_palette_for_every_theme_and_state() {
             "switch CSS must emit {snippet:?}, got:\n{css}"
         );
     }
+}
+
+fn button_value(label: &str, availability: Availability) -> Button {
+    Button {
+        control_id: ControlId::new("save"),
+        action_id: ActionId::new("save.action"),
+        label: label.into(),
+        availability,
+        status: BusinessStatus::Idle,
+        helper_text: None,
+        direction: Direction::Ltr,
+    }
+}
+
+fn navigation_group(items: &[(&str, &str)]) -> NavigationGroup {
+    NavigationGroup {
+        control_id: ControlId::new("places"),
+        name: "Places".into(),
+        items: items
+            .iter()
+            .map(|(id, label)| NavigationItem {
+                target_id: ActionId::new(*id),
+                label: (*label).into(),
+                availability: Availability::Enabled,
+            })
+            .collect(),
+        current: items.first().map(|(id, _)| ActionId::new(*id)),
+        direction: Direction::Ltr,
+    }
+}
+
+#[test]
+fn symbolic_icon_names_follow_the_grammar_and_byte_limit() {
+    let longest_valid = format!("{}-symbolic", "a".repeat(119));
+    assert_eq!(longest_valid.len(), 128);
+    for valid in [
+        "folder-symbolic",
+        "a-symbolic",
+        "0-symbolic",
+        "folder-2-symbolic",
+        "folder--symbolic",
+        longest_valid.as_str(),
+    ] {
+        assert!(
+            crate::model::validate_symbolic_icon_name(valid).is_ok(),
+            "{valid:?} must be accepted as a symbolic icon name"
+        );
+    }
+
+    let too_long = format!("{}-symbolic", "a".repeat(120));
+    assert_eq!(too_long.len(), 129);
+    for invalid in [
+        "",
+        "-symbolic",
+        "folder",
+        "folder.symbolic",
+        "Folder-symbolic",
+        "folder_symbolic",
+        "folder-symbolic.svg",
+        "folder/symbolic",
+        "/usr/share/icons/folder-symbolic",
+        "../folder-symbolic",
+        "file:///tmp/folder-symbolic",
+        "/home/secret/folder-symbolic",
+        "folder-symbolic\n",
+        "中文-symbolic",
+        too_long.as_str(),
+    ] {
+        let error = crate::model::validate_symbolic_icon_name(invalid)
+            .expect_err("invalid symbolic icon names must be rejected");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(
+            !error.diagnostic.contains("secret") && !error.diagnostic.contains("folder"),
+            "diagnostic must not echo the rejected icon name: {}",
+            error.diagnostic
+        );
+    }
+}
+
+#[test]
+fn button_icon_bindings_validate_and_replace_atomically() {
+    let (sender, receiver) = mpsc::channel();
+    let queued_sender = sender.clone();
+    let mut core = ViewCore::bind(
+        ControlModel::Button(button_value("New folder", Availability::Enabled)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        10,
+        sender,
+        ViewExtras::ButtonIcon(Some(ButtonIcon {
+            name: "folder-symbolic".into(),
+        })),
+    )
+    .expect("button binds with a symbolic icon");
+    assert_eq!(core.revision(), 10);
+    assert_eq!(core.visible_button_icon(), Some("folder-symbolic"));
+
+    let mut rejected = 0;
+    let too_long = "a".repeat(129);
+    for invalid in [
+        "/usr/share/icons/folder-symbolic",
+        "folder",
+        too_long.as_str(),
+    ] {
+        queued_sender
+            .send(UserEvent {
+                model_revision: 10,
+                action_id: ActionId::new("save.action"),
+                kind: UserEventKind::Activated,
+            })
+            .expect("queue one unread original event");
+        let error = core
+            .update(
+                ControlModel::Button(button_value(
+                    "Different candidate",
+                    Availability::Disabled {
+                        reason: "candidate disabled".into(),
+                    },
+                )),
+                DisplayTokens::default(),
+                AccessibilityPreferences::default(),
+                11,
+                ViewExtras::ButtonIcon(Some(ButtonIcon {
+                    name: invalid.into(),
+                })),
+            )
+            .expect_err("invalid icon names reject the whole update");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(core.revision(), 10);
+        assert_eq!(core.visible_button_icon(), Some("folder-symbolic"));
+        match core.model() {
+            ControlModel::Button(model) => assert_eq!(model.label, "New folder"),
+            _ => panic!("button model must stay bound"),
+        }
+        let queued = receiver
+            .try_recv()
+            .expect("rejected update keeps the unread original event");
+        assert_eq!(queued.model_revision, 10);
+        assert_eq!(queued.action_id, ActionId::new("save.action"));
+        assert_eq!(queued.kind, UserEventKind::Activated);
+        assert!(receiver.try_recv().is_err());
+        rejected += 1;
+    }
+    assert_eq!(rejected, 3);
+
+    for (label, icon, context) in [
+        (
+            "New folder",
+            Some(ButtonIcon {
+                name: "/usr/share/icons/folder-symbolic".into(),
+            }),
+            "invalid name",
+        ),
+        (
+            "New folder",
+            Some(ButtonIcon {
+                name: too_long.as_str().into(),
+            }),
+            "too long name",
+        ),
+        (
+            "New folder",
+            Some(ButtonIcon {
+                name: "folder".into(),
+            }),
+            "missing suffix",
+        ),
+    ] {
+        let (sender, _receiver) = mpsc::channel();
+        let error = ViewCore::bind(
+            ControlModel::Button(button_value(label, Availability::Enabled)),
+            DisplayTokens::default(),
+            AccessibilityPreferences::default(),
+            10,
+            sender,
+            ViewExtras::ButtonIcon(icon),
+        )
+        .expect_err("invalid icon names reject the initial bind");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{context}");
+    }
+
+    let longest_valid = format!("{}-symbolic", "b".repeat(119));
+    core.update(
+        ControlModel::Button(button_value("New folder", Availability::Enabled)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        11,
+        ViewExtras::ButtonIcon(Some(ButtonIcon {
+            name: longest_valid.clone(),
+        })),
+    )
+    .expect("rejected revision is reusable with a 128-byte valid name");
+    assert_eq!(core.revision(), 11);
+    assert_eq!(core.visible_button_icon(), Some(longest_valid.as_str()));
+
+    core.update(
+        ControlModel::Button(button_value("New folder", Availability::Enabled)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        12,
+        ViewExtras::ButtonIcon(None),
+    )
+    .expect("explicit None clears the icon");
+    assert_eq!(core.visible_button_icon(), None);
+
+    core.update(
+        ControlModel::Button(button_value("New folder", Availability::Enabled)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        13,
+        ViewExtras::ButtonIcon(Some(ButtonIcon {
+            name: "folder-symbolic".into(),
+        })),
+    )
+    .expect("icon restores on a later update");
+    assert_eq!(core.visible_button_icon(), Some("folder-symbolic"));
+
+    core.update(
+        ControlModel::Button(button_value("New folder", Availability::Enabled)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        14,
+        ViewExtras::None,
+    )
+    .expect("legacy entry clears the icon");
+    assert_eq!(core.visible_button_icon(), None);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn navigation_item_icons_bind_by_item_id_and_reject_whole_updates() {
+    let model = navigation_group(&[("places.home", "Home"), ("places.trash", "Trash")]);
+    let icons_for_trash = [NavigationItemIcon {
+        target_id: ActionId::new("places.trash"),
+        name: "folder-symbolic".into(),
+    }];
+    let (sender, receiver) = mpsc::channel();
+    let queued_sender = sender.clone();
+    let mut core = ViewCore::bind(
+        ControlModel::NavigationGroup(model.clone()),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        10,
+        sender,
+        ViewExtras::NavigationIcons(icons_for_trash.to_vec()),
+    )
+    .expect("navigation group binds with one item icon");
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.home")),
+        None
+    );
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.trash")),
+        Some("folder-symbolic")
+    );
+
+    let candidate_with_other_id = navigation_group(&[
+        ("places.other", "Different"),
+        ("places.trash", "Candidate trash"),
+    ]);
+    // All candidate IDs exist and are unique, so only the invalid name can
+    // reject this round; label, order and current all differ observably.
+    let candidate_with_invalid_name = navigation_group(&[
+        ("places.trash", "Candidate trash"),
+        ("places.home", "Candidate home"),
+    ]);
+    for (candidate, icons, context) in [
+        (
+            candidate_with_other_id.clone(),
+            vec![NavigationItemIcon {
+                target_id: ActionId::new("places.unknown"),
+                name: "folder-symbolic".into(),
+            }],
+            "unknown item id",
+        ),
+        (
+            candidate_with_other_id.clone(),
+            vec![
+                NavigationItemIcon {
+                    target_id: ActionId::new("places.trash"),
+                    name: "folder-symbolic".into(),
+                },
+                NavigationItemIcon {
+                    target_id: ActionId::new("places.trash"),
+                    name: "other-symbolic".into(),
+                },
+            ],
+            "duplicate item id",
+        ),
+        (
+            candidate_with_invalid_name.clone(),
+            vec![
+                NavigationItemIcon {
+                    target_id: ActionId::new("places.home"),
+                    name: "folder-symbolic".into(),
+                },
+                NavigationItemIcon {
+                    target_id: ActionId::new("places.trash"),
+                    name: "no-suffix".into(),
+                },
+            ],
+            "invalid icon name",
+        ),
+    ] {
+        queued_sender
+            .send(UserEvent {
+                model_revision: 10,
+                action_id: ActionId::new("places.trash"),
+                kind: UserEventKind::Activated,
+            })
+            .expect("queue one unread original event");
+        let error = core
+            .update(
+                ControlModel::NavigationGroup(candidate),
+                DisplayTokens::default(),
+                AccessibilityPreferences::default(),
+                11,
+                ViewExtras::NavigationIcons(icons),
+            )
+            .expect_err("invalid navigation icon associations reject the whole update");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{context}");
+        assert_eq!(core.revision(), 10, "{context}");
+        match core.model() {
+            ControlModel::NavigationGroup(bound) => {
+                assert_eq!(
+                    bound
+                        .items
+                        .iter()
+                        .map(|item| (item.target_id.as_str(), item.label.as_str()))
+                        .collect::<Vec<_>>(),
+                    vec![("places.home", "Home"), ("places.trash", "Trash")],
+                    "{context}"
+                );
+                assert_eq!(
+                    bound.current.as_ref().map(ActionId::as_str),
+                    Some("places.home"),
+                    "{context}"
+                );
+            }
+            _ => panic!("{context}: navigation group model must stay bound"),
+        }
+        assert_eq!(
+            core.visible_navigation_icon(&ActionId::new("places.home")),
+            None,
+            "{context}"
+        );
+        assert_eq!(
+            core.visible_navigation_icon(&ActionId::new("places.trash")),
+            Some("folder-symbolic"),
+            "{context}"
+        );
+        let queued = receiver
+            .try_recv()
+            .expect("rejected navigation update keeps the unread original event");
+        assert_eq!(queued.model_revision, 10, "{context}");
+        assert_eq!(queued.action_id, ActionId::new("places.trash"), "{context}");
+        assert_eq!(queued.kind, UserEventKind::Activated, "{context}");
+        assert!(receiver.try_recv().is_err(), "{context}");
+    }
+
+    // The invalid-name candidate itself is acceptable with valid names, so
+    // the rejection above can only come from name validation.
+    let (probe_sender, _probe_receiver) = mpsc::channel();
+    ViewCore::bind(
+        ControlModel::NavigationGroup(candidate_with_invalid_name.clone()),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        10,
+        probe_sender,
+        ViewExtras::NavigationIcons(vec![
+            NavigationItemIcon {
+                target_id: ActionId::new("places.home"),
+                name: "folder-symbolic".into(),
+            },
+            NavigationItemIcon {
+                target_id: ActionId::new("places.trash"),
+                name: "other-symbolic".into(),
+            },
+        ]),
+    )
+    .expect("the invalid-name candidate is valid once the icon name is valid");
+
+    for (icons, context) in [
+        (
+            vec![NavigationItemIcon {
+                target_id: ActionId::new("places.trash"),
+                name: "folder".into(),
+            }],
+            "invalid name",
+        ),
+        (
+            vec![NavigationItemIcon {
+                target_id: ActionId::new("places.unknown"),
+                name: "folder-symbolic".into(),
+            }],
+            "unknown item id",
+        ),
+        (
+            vec![
+                NavigationItemIcon {
+                    target_id: ActionId::new("places.trash"),
+                    name: "folder-symbolic".into(),
+                },
+                NavigationItemIcon {
+                    target_id: ActionId::new("places.trash"),
+                    name: "other-symbolic".into(),
+                },
+            ],
+            "duplicate item id",
+        ),
+    ] {
+        let (sender, _receiver) = mpsc::channel();
+        let error = ViewCore::bind(
+            ControlModel::NavigationGroup(model.clone()),
+            DisplayTokens::default(),
+            AccessibilityPreferences::default(),
+            10,
+            sender,
+            ViewExtras::NavigationIcons(icons),
+        )
+        .expect_err("invalid navigation icon associations reject the initial bind");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{context}");
+    }
+
+    // The rejected revision is reusable; reordering items keeps the icon on
+    // the named item instead of moving it by position.
+    let reordered = navigation_group(&[("places.trash", "Trash"), ("places.home", "Home")]);
+    core.update(
+        ControlModel::NavigationGroup(reordered),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        11,
+        ViewExtras::NavigationIcons(icons_for_trash.to_vec()),
+    )
+    .expect("rejected revision is reusable after correcting the associations");
+    assert_eq!(core.revision(), 11);
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.home")),
+        None
+    );
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.trash")),
+        Some("folder-symbolic")
+    );
+
+    core.update(
+        ControlModel::NavigationGroup(model.clone()),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        12,
+        ViewExtras::NavigationIcons(Vec::new()),
+    )
+    .expect("empty association list clears the icons");
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.trash")),
+        None
+    );
+
+    core.update(
+        ControlModel::NavigationGroup(model.clone()),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        13,
+        ViewExtras::NavigationIcons(icons_for_trash.to_vec()),
+    )
+    .expect("icon restores on a later update");
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.trash")),
+        Some("folder-symbolic")
+    );
+
+    core.update(
+        ControlModel::NavigationGroup(model),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        14,
+        ViewExtras::None,
+    )
+    .expect("legacy entry clears the icons");
+    assert_eq!(
+        core.visible_navigation_icon(&ActionId::new("places.trash")),
+        None
+    );
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn legacy_button_and_navigation_structs_keep_their_original_fields() {
+    let item = NavigationItem {
+        target_id: ActionId::new("nav.home"),
+        label: "Home".into(),
+        availability: Availability::Enabled,
+    };
+    let group = NavigationGroup {
+        control_id: ControlId::new("nav"),
+        name: "Navigation".into(),
+        items: vec![item],
+        current: Some(ActionId::new("nav.home")),
+        direction: Direction::Ltr,
+    };
+    let button = Button {
+        control_id: ControlId::new("save"),
+        action_id: ActionId::new("save.action"),
+        label: "Save".into(),
+        availability: Availability::Enabled,
+        status: BusinessStatus::Idle,
+        helper_text: None,
+        direction: Direction::Ltr,
+    };
+
+    assert_eq!(
+        legacy_model_exhaustive(&ControlModel::NavigationGroup(group)),
+        "navigation"
+    );
+    assert_eq!(
+        legacy_model_exhaustive(&ControlModel::Button(button)),
+        "button"
+    );
+    assert_eq!(
+        legacy_event_exhaustive(&UserEventKind::Activated),
+        "activated"
+    );
+    assert_eq!(
+        legacy_event_exhaustive(&UserEventKind::SwitchRequested { desired: true }),
+        "switch"
+    );
 }
