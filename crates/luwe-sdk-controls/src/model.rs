@@ -125,6 +125,31 @@ pub struct Switch {
     pub direction: Direction,
 }
 
+/// Host-supplied pair of switch state labels, shown verbatim for the
+/// confirmed `checked` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchStateLabels {
+    pub on: String,
+    pub off: String,
+}
+
+impl SwitchStateLabels {
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_switch_label(&self.on, "on")?;
+        validate_switch_label(&self.off, "off")
+    }
+}
+
+fn validate_switch_label(text: &str, name: &str) -> Result<()> {
+    if text.contains('\0') || text.trim().is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("switch state label `{name}` must be non-blank text without NUL"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub control_id: ControlId,
