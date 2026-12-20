@@ -699,10 +699,142 @@ fn build_button(model: &crate::model::Button, sink: &Arc<dyn EventSink>) -> GtkB
     container
 }
 
+const SWITCH_TRACK_WIDTH: f64 = 40.0;
+const SWITCH_KNOB_SIZE: f64 = 14.0;
+const SWITCH_KNOB_INSET: f64 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchKnobEnd {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemColor {
+    Canvas,
+    CanvasText,
+    Highlight,
+    HighlightText,
+}
+
+impl SystemColor {
+    const fn css(self) -> &'static str {
+        match self {
+            Self::Canvas => "@theme_bg_color",
+            Self::CanvasText => "@theme_fg_color",
+            Self::Highlight => "@theme_selected_bg_color",
+            Self::HighlightText => "@theme_selected_fg_color",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchColor {
+    Token([u8; 3]),
+    System(SystemColor),
+}
+
+impl SwitchColor {
+    fn css(self) -> String {
+        match self {
+            Self::Token([red, green, blue]) => format!("#{red:02X}{green:02X}{blue:02X}"),
+            Self::System(color) => color.css().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwitchPalette {
+    pub border: SwitchColor,
+    pub track: SwitchColor,
+    pub knob: SwitchColor,
+}
+
+pub(crate) fn switch_state_label(checked: bool) -> &'static str {
+    if checked {
+        "On"
+    } else {
+        "Off"
+    }
+}
+
+pub(crate) fn switch_knob_end(direction: Direction, checked: bool) -> SwitchKnobEnd {
+    match (direction, checked) {
+        (Direction::Ltr, false) | (Direction::Rtl, true) => SwitchKnobEnd::Start,
+        (Direction::Ltr, true) | (Direction::Rtl, false) => SwitchKnobEnd::End,
+    }
+}
+
+pub(crate) fn switch_knob_offset(direction: Direction, checked: bool) -> f64 {
+    match switch_knob_end(direction, checked) {
+        SwitchKnobEnd::Start => 0.0,
+        SwitchKnobEnd::End => SWITCH_TRACK_WIDTH - SWITCH_KNOB_SIZE - 2.0 * SWITCH_KNOB_INSET,
+    }
+}
+
+pub(crate) fn switch_palette(theme: Theme, checked: bool) -> SwitchPalette {
+    let token = SwitchColor::Token;
+    let system = SwitchColor::System;
+    match (theme, checked) {
+        (Theme::Light, false) => SwitchPalette {
+            border: token([0xD7, 0xDC, 0xE8]),
+            track: token([0xFF, 0xFF, 0xFF]),
+            knob: token([0x5D, 0x64, 0x70]),
+        },
+        (Theme::Light, true) => SwitchPalette {
+            border: token([0x00, 0x67, 0xC0]),
+            track: token([0x00, 0x67, 0xC0]),
+            knob: token([0xFF, 0xFF, 0xFF]),
+        },
+        (Theme::Dark, false) => SwitchPalette {
+            border: token([0x4A, 0x4D, 0x54]),
+            track: token([0x2B, 0x2D, 0x31]),
+            knob: token([0xC4, 0xC7, 0xCC]),
+        },
+        (Theme::Dark, true) => SwitchPalette {
+            border: token([0x8A, 0xB4, 0xF8]),
+            track: token([0x8A, 0xB4, 0xF8]),
+            knob: token([0x14, 0x24, 0x3A]),
+        },
+        (Theme::HighContrast, false) => SwitchPalette {
+            border: system(SystemColor::CanvasText),
+            track: system(SystemColor::Canvas),
+            knob: system(SystemColor::CanvasText),
+        },
+        (Theme::HighContrast, true) => SwitchPalette {
+            border: system(SystemColor::Highlight),
+            track: system(SystemColor::Highlight),
+            knob: system(SystemColor::HighlightText),
+        },
+    }
+}
+
+pub(crate) fn switch_css() -> String {
+    let mut css = String::new();
+    for (class, theme) in [
+        ("luwe-light", Theme::Light),
+        ("luwe-dark", Theme::Dark),
+        ("luwe-hc", Theme::HighContrast),
+    ] {
+        for (on_class, checked) in [("", false), (".luwe-on ", true)] {
+            let palette = switch_palette(theme, checked);
+            css.push_str(&format!(
+                ".{class} {on_class}.luwe-switch-track {{\n  border-color: {};\n  background-color: {};\n}}\n",
+                palette.border.css(),
+                palette.track.css()
+            ));
+            css.push_str(&format!(
+                ".{class} {on_class}.luwe-switch-knob {{\n  background-color: {};\n}}\n",
+                palette.knob.css()
+            ));
+        }
+    }
+    css
+}
+
 fn build_switch(model: &Switch, sink: &Arc<dyn EventSink>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
-    let state_text = if model.checked { "On" } else { "Off" };
-    let button = wrapped_button(&format!("{}: {state_text}", model.label));
+    let button = GtkButton::new();
     button.set_widget_name(&focus_key("action", model.action_id.as_str()));
     button.add_css_class("luwe-switch");
     if model.checked {
@@ -715,6 +847,33 @@ fn build_switch(model: &Switch, sink: &Arc<dyn EventSink>) -> GtkBox {
     } else {
         AccessibleTristate::False
     })]);
+
+    let direction = match model.direction {
+        Direction::Ltr => TextDirection::Ltr,
+        Direction::Rtl => TextDirection::Rtl,
+    };
+    let content = GtkBox::new(Orientation::Horizontal, 8);
+    content.set_direction(direction);
+    content.set_valign(gtk4::Align::Center);
+    let label = text_label(&model.label);
+    label.set_hexpand(true);
+    label.set_valign(gtk4::Align::Center);
+    let state_label = Label::new(Some(switch_state_label(model.checked)));
+    state_label.set_valign(gtk4::Align::Center);
+    let track = gtk4::Fixed::new();
+    track.add_css_class("luwe-switch-track");
+    track.set_direction(direction);
+    track.set_valign(gtk4::Align::Center);
+    let knob = GtkBox::new(Orientation::Horizontal, 0);
+    knob.add_css_class("luwe-switch-knob");
+    knob.set_direction(direction);
+    let knob_x = switch_knob_offset(model.direction, model.checked);
+    track.put(&knob, knob_x, 0.0);
+    content.append(&label);
+    content.append(&state_label);
+    content.append(&track);
+    button.set_child(Some(&content));
+
     if let Some(reason) = availability_reason(&model.availability) {
         button.set_tooltip_text(Some(reason));
         button.update_property(&[Property::Description(reason)]);
@@ -1147,7 +1306,7 @@ const CSS: &str = r#"
   min-width: 48px;
 }
 .luwe-dark button:hover {
-  background-color: #2F3136;
+  background-color: #202124;
 }
 .luwe-dark button:active {
   background-color: #303F52;
@@ -1186,7 +1345,7 @@ const CSS: &str = r#"
   border-radius: 8px;
 }
 .luwe-dark list row:hover {
-  background-color: #2F3136;
+  background-color: #202124;
 }
 .luwe-dark list row:selected {
   background-color: #303F52;
@@ -1253,7 +1412,8 @@ const CSS: &str = r#"
   min-width: 48px;
 }
 .luwe-hc button:focus {
-  border: 3px solid @theme_fg_color;
+  border: 3px solid @theme_selected_bg_color;
+  box-shadow: 0 0 0 2px @theme_selected_bg_color;
 }
 .luwe-hc entry,
 .luwe-hc textview {
@@ -1267,7 +1427,8 @@ const CSS: &str = r#"
 }
 .luwe-hc entry:focus,
 .luwe-hc textview:focus {
-  border: 3px solid @theme_fg_color;
+  border: 3px solid @theme_selected_bg_color;
+  box-shadow: 0 0 0 2px @theme_selected_bg_color;
 }
 .luwe-hc checkbutton {
   min-height: 48px;
@@ -1320,6 +1481,80 @@ const CSS: &str = r#"
 .luwe-hc .luwe-success .luwe-secondary {
   color: @theme_fg_color;
 }
+.luwe-light button.suggested-action,
+.luwe-light button.suggested-action:hover,
+.luwe-light button.suggested-action:active {
+  background-color: #0067C0;
+  border-color: #0067C0;
+  color: #FFFFFF;
+}
+.luwe-dark button.suggested-action,
+.luwe-dark button.suggested-action:hover,
+.luwe-dark button.suggested-action:active {
+  background-color: #8AB4F8;
+  border-color: #8AB4F8;
+  color: #14243A;
+}
+.luwe-hc button.suggested-action,
+.luwe-hc button.suggested-action:hover,
+.luwe-hc button.suggested-action:active {
+  background-color: @theme_selected_bg_color;
+  border-color: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
+}
+.luwe-light button.luwe-switch,
+.luwe-dark button.luwe-switch,
+.luwe-hc button.luwe-switch {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  padding: 0;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 8px;
+}
+.luwe-light button.luwe-switch:hover,
+.luwe-light button.luwe-switch:active,
+.luwe-dark button.luwe-switch:hover,
+.luwe-dark button.luwe-switch:active,
+.luwe-hc button.luwe-switch:hover,
+.luwe-hc button.luwe-switch:active {
+  background-color: transparent;
+}
+.luwe-light button.luwe-switch:focus {
+  box-shadow: 0 0 0 2px #0067C0;
+}
+.luwe-dark button.luwe-switch:focus {
+  box-shadow: 0 0 0 2px #8AB4F8;
+}
+.luwe-hc button.luwe-switch:focus {
+  border: none;
+  box-shadow: 0 0 0 3px @theme_selected_bg_color;
+}
+.luwe-light .luwe-switch-track,
+.luwe-dark .luwe-switch-track {
+  min-width: 34px;
+  min-height: 14px;
+  padding: 2px;
+  border-width: 1px;
+  border-style: solid;
+  border-radius: 10px;
+}
+.luwe-hc .luwe-switch-track {
+  min-width: 34px;
+  min-height: 14px;
+  padding: 1px;
+  border-width: 2px;
+  border-style: solid;
+  border-radius: 10px;
+}
+.luwe-light .luwe-switch-knob,
+.luwe-dark .luwe-switch-knob,
+.luwe-hc .luwe-switch-knob {
+  min-width: 14px;
+  min-height: 14px;
+  border-radius: 7px;
+}
 .luwe-reduced-motion {
   transition: none;
 }
@@ -1330,9 +1565,6 @@ const CSS: &str = r#"
 .luwe-dialog {
   padding: 12px;
 }
-.luwe-switch.luwe-on {
-  font-weight: bold;
-}
 "#;
 
 static CSS_INSTALLED: Once = Once::new();
@@ -1342,8 +1574,9 @@ pub(crate) fn install_css() {
         let Some(display) = gtk4::gdk::Display::default() else {
             return;
         };
+        let css = format!("{CSS}{}", switch_css());
         let provider = CssProvider::new();
-        provider.load_from_data(CSS);
+        provider.load_from_data(&css);
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
