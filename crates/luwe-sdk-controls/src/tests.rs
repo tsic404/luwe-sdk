@@ -18,6 +18,33 @@ fn button(label: &str, availability: Availability) -> ControlModel {
     })
 }
 
+fn switch_model(checked: bool, status: BusinessStatus) -> Switch {
+    Switch {
+        control_id: ControlId::new("quiet"),
+        action_id: ActionId::new("quiet.toggle"),
+        label: "Quiet mode".into(),
+        checked,
+        availability: Availability::Enabled,
+        status,
+        helper_text: None,
+        direction: Direction::Ltr,
+    }
+}
+
+fn chinese_labels() -> SwitchStateLabels {
+    SwitchStateLabels {
+        on: "开".into(),
+        off: "关".into(),
+    }
+}
+
+fn english_labels() -> SwitchStateLabels {
+    SwitchStateLabels {
+        on: "On".into(),
+        off: "Off".into(),
+    }
+}
+
 #[test]
 fn rejects_negative_initial_revision_without_a_view() {
     let (sender, _receiver) = mpsc::channel();
@@ -27,6 +54,7 @@ fn rejects_negative_initial_revision_without_a_view() {
         AccessibilityPreferences::default(),
         -1,
         sender,
+        None,
     )
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -41,6 +69,7 @@ fn rejects_equal_or_decreasing_revision_and_keeps_state() {
         AccessibilityPreferences::default(),
         10,
         sender,
+        None,
     )
     .unwrap();
     let error = core
@@ -54,6 +83,7 @@ fn rejects_equal_or_decreasing_revision_and_keeps_state() {
             DisplayTokens::default(),
             AccessibilityPreferences::default(),
             10,
+            None,
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -68,6 +98,7 @@ fn rejects_equal_or_decreasing_revision_and_keeps_state() {
             DisplayTokens::default(),
             AccessibilityPreferences::default(),
             9,
+            None,
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -90,6 +121,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         AccessibilityPreferences::default(),
         10,
         sender,
+        None,
     )
     .unwrap();
     let action = ActionId::new("save.action");
@@ -99,6 +131,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         DisplayTokens::default(),
         AccessibilityPreferences::default(),
         11,
+        None,
     )
     .unwrap();
     let event = receiver.try_recv().unwrap();
@@ -121,6 +154,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         AccessibilityPreferences::default(),
         1,
         sender,
+        None,
     )
     .unwrap();
     core.emit(&action, crate::view::UserEventKind::Activated);
@@ -138,6 +172,7 @@ fn emits_one_event_with_bound_revision_and_ignores_disabled_actions() {
         AccessibilityPreferences::default(),
         1,
         sender,
+        None,
     )
     .unwrap();
     core.emit(&action, crate::view::UserEventKind::Activated);
@@ -982,11 +1017,312 @@ fn collection_grid_navigation_skips_fully_disabled_rows() {
 }
 
 #[test]
-fn switch_state_label_follows_checked_state() {
+fn switch_state_label_uses_host_pair_or_defaults_to_english() {
     use crate::view::switch_state_label;
 
-    assert_eq!(switch_state_label(false), "Off");
-    assert_eq!(switch_state_label(true), "On");
+    let chinese = chinese_labels();
+    let english = english_labels();
+    assert_eq!(switch_state_label(false, Some(&chinese)), "关");
+    assert_eq!(switch_state_label(true, Some(&chinese)), "开");
+    assert_eq!(switch_state_label(false, Some(&english)), "Off");
+    assert_eq!(switch_state_label(true, Some(&english)), "On");
+    assert_eq!(switch_state_label(false, None), "Off");
+    assert_eq!(switch_state_label(true, None), "On");
+}
+
+#[test]
+fn switch_bind_and_update_validate_label_pairs_atomically() {
+    let (sender, receiver) = mpsc::channel();
+    let invalid_pairs = [
+        SwitchStateLabels {
+            on: " \t".into(),
+            off: "关".into(),
+        },
+        SwitchStateLabels {
+            on: "secret\0on".into(),
+            off: "关".into(),
+        },
+        SwitchStateLabels {
+            on: "开".into(),
+            off: "\n".into(),
+        },
+        SwitchStateLabels {
+            on: "开".into(),
+            off: "hide\0off".into(),
+        },
+    ];
+    for labels in &invalid_pairs {
+        let error = ViewCore::bind(
+            ControlModel::Switch(switch_model(false, BusinessStatus::Idle)),
+            DisplayTokens::default(),
+            AccessibilityPreferences::default(),
+            0,
+            sender.clone(),
+            Some(labels.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!error.diagnostic.contains("secret"));
+        assert!(!error.diagnostic.contains("hide"));
+    }
+
+    let mut core = ViewCore::bind(
+        ControlModel::Switch(switch_model(false, BusinessStatus::Idle)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        10,
+        sender,
+        Some(chinese_labels()),
+    )
+    .expect("valid label pair binds");
+    assert_eq!(core.revision(), 10);
+    assert_eq!(core.visible_switch_label(), Some("关"));
+
+    for labels in [
+        SwitchStateLabels {
+            on: "   ".into(),
+            off: "关".into(),
+        },
+        SwitchStateLabels {
+            on: "开".into(),
+            off: "bad\0text".into(),
+        },
+    ] {
+        let error = core
+            .update(
+                ControlModel::Switch(switch_model(true, BusinessStatus::Idle)),
+                DisplayTokens::default(),
+                AccessibilityPreferences::default(),
+                11,
+                Some(labels),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(core.revision(), 10);
+        assert_eq!(core.visible_switch_label(), Some("关"));
+        match core.model() {
+            ControlModel::Switch(model) => assert!(!model.checked),
+            _ => panic!("switch model must stay bound"),
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // A rejected update leaves its revision unused and the next valid pair
+    // replaces the whole label set.
+    core.update(
+        ControlModel::Switch(switch_model(true, BusinessStatus::Confirmed)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        11,
+        Some(english_labels()),
+    )
+    .expect("rejected revision is reusable after correcting the labels");
+    assert_eq!(core.revision(), 11);
+    assert_eq!(core.visible_switch_label(), Some("On"));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn switch_label_updates_keep_state_and_clear_on_none_or_legacy_entry() {
+    if !switch_view_display_ready() {
+        return;
+    }
+    let mut view = crate::Control::bind_switch(
+        switch_model(false, BusinessStatus::Loading),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        10,
+        Some(chinese_labels()),
+    )
+    .expect("switch binds with labels");
+    let events = view.user_events();
+    assert_eq!(visible_switch_label(view.widget()), "关");
+    assert_eq!(view.model_revision(), 10);
+
+    view.update_switch(
+        switch_model(false, BusinessStatus::Confirmed),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        11,
+        Some(chinese_labels()),
+    )
+    .expect("chinese update applies");
+    assert_eq!(visible_switch_label(view.widget()), "关");
+    assert_eq!(view.model_revision(), 11);
+    assert!(events.try_recv().is_err());
+
+    // The legacy entry carries no label pair and must fall back to On/Off
+    // rather than retaining the distinct Chinese pair bound above.
+    view.update(
+        ControlModel::Switch(switch_model(false, BusinessStatus::Confirmed)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        12,
+    )
+    .expect("legacy update applies");
+    assert_eq!(visible_switch_label(view.widget()), "Off");
+    assert_eq!(view.model_revision(), 12);
+    match view.model() {
+        ControlModel::Switch(model) => {
+            assert!(!model.checked);
+            assert_eq!(model.status, BusinessStatus::Confirmed);
+        }
+        _ => panic!("switch model must remain bound"),
+    }
+    assert!(events.try_recv().is_err());
+
+    view.update_switch(
+        switch_model(false, BusinessStatus::Confirmed),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        13,
+        Some(chinese_labels()),
+    )
+    .expect("chinese rebind applies");
+    assert_eq!(visible_switch_label(view.widget()), "关");
+    assert_eq!(view.model_revision(), 13);
+
+    view.update_switch(
+        switch_model(false, BusinessStatus::Confirmed),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        14,
+        None,
+    )
+    .expect("update without labels applies");
+    assert_eq!(visible_switch_label(view.widget()), "Off");
+    assert_eq!(view.model_revision(), 14);
+
+    view.update_switch(
+        switch_model(true, BusinessStatus::Confirmed),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        15,
+        Some(chinese_labels()),
+    )
+    .expect("chinese on labels apply");
+    assert_eq!(visible_switch_label(view.widget()), "开");
+
+    view.update_switch(
+        switch_model(true, BusinessStatus::Confirmed),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        16,
+        None,
+    )
+    .expect("on update without labels applies");
+    assert_eq!(visible_switch_label(view.widget()), "On");
+
+    view.update_switch(
+        switch_model(true, BusinessStatus::Confirmed),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        17,
+        Some(chinese_labels()),
+    )
+    .expect("chinese on labels rebind");
+    assert_eq!(visible_switch_label(view.widget()), "开");
+
+    view.update(
+        ControlModel::Switch(switch_model(true, BusinessStatus::Confirmed)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        18,
+    )
+    .expect("legacy on update applies");
+    assert_eq!(visible_switch_label(view.widget()), "On");
+    assert_eq!(view.model_revision(), 18);
+    assert!(events.try_recv().is_err());
+}
+
+fn switch_view_display_ready() -> bool {
+    if gtk4::init().is_ok() {
+        return true;
+    }
+    if std::env::var_os("LUWE_SDK_REQUIRE_DISPLAY").is_some() {
+        panic!("GTK 4 display is required for the switch legacy-entry unit test");
+    }
+    eprintln!(
+        "skipping switch legacy-entry unit test: no display (set LUWE_SDK_REQUIRE_DISPLAY=1 to require one)"
+    );
+    false
+}
+
+fn visible_switch_label(root: &gtk4::Widget) -> String {
+    use gtk4::prelude::*;
+
+    fn find_named(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
+        if root.widget_name() == name {
+            return Some(root.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(candidate) = child {
+            if let Some(found) = find_named(&candidate, name) {
+                return Some(found);
+            }
+            child = candidate.next_sibling();
+        }
+        None
+    }
+
+    let button = find_named(root, "focus:action:quiet.toggle")
+        .expect("switch button exists")
+        .downcast::<gtk4::Button>()
+        .expect("switch control is a button");
+    let content = button
+        .first_child()
+        .expect("switch has content")
+        .downcast::<gtk4::Box>()
+        .expect("switch content is a box");
+    let mut labels = Vec::new();
+    let mut child = content.first_child();
+    while let Some(widget) = child {
+        if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+            labels.push(label.text().to_string());
+        }
+        child = widget.next_sibling();
+    }
+    assert!(
+        labels.len() >= 2,
+        "switch needs a model label and a state label, got {labels:?}"
+    );
+    labels[1].clone()
+}
+
+#[test]
+fn switch_status_copy_is_independent_of_state_labels() {
+    use crate::view::status_text;
+
+    let (sender, receiver) = mpsc::channel();
+    let mut core = ViewCore::bind(
+        ControlModel::Switch(switch_model(false, BusinessStatus::Loading)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        10,
+        sender,
+        Some(chinese_labels()),
+    )
+    .expect("switch binds with labels");
+    assert_eq!(core.visible_switch_label(), Some("关"));
+    assert_eq!(
+        status_text(&BusinessStatus::Loading),
+        Some("Loading\u{2026}".into())
+    );
+
+    core.update(
+        ControlModel::Switch(switch_model(true, BusinessStatus::Confirmed)),
+        DisplayTokens::default(),
+        AccessibilityPreferences::default(),
+        11,
+        Some(chinese_labels()),
+    )
+    .expect("confirmed update applies");
+    assert_eq!(core.visible_switch_label(), Some("开"));
+    assert_eq!(
+        status_text(&BusinessStatus::Confirmed),
+        Some("Confirmed".into())
+    );
+    assert!(receiver.try_recv().is_err());
 }
 
 #[test]

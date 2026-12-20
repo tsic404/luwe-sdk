@@ -12,8 +12,8 @@
 | `crates/luwe-sdk-locale/src/catalog.rs` | `CatalogBundle::load`/`translate`, per-message fallback, diagnostics, typed arguments (M-8, C-33–C-35, C-37). |
 | `crates/luwe-sdk-locale/src/data.rs` | Fixed data root discovery, manifest and SHA-256 verification, cached ICU4X blob providers, pinned percent/currency table and cardinals, tzdb pack parsing (M-10, C-38, C-39). |
 | `crates/luwe-sdk-locale/src/version.rs` | `Library::version()` metadata (C-38). |
-| `crates/luwe-sdk-controls/src/model.rs` | Host-owned control models, availability/business status, display tokens and accessibility preferences (M-7, C-26–C-31, C-58). |
-| `crates/luwe-sdk-controls/src/view.rs` | `Control::bind`, `View::update`, `View::user_events`, GTK 4 widget rendering, revision checks and event revision capture (M-7, C-32). |
+| `crates/luwe-sdk-controls/src/model.rs` | Host-owned control models, availability/business status, display tokens, accessibility preferences and `SwitchStateLabels` (M-7, C-26–C-31, C-50, C-58). |
+| `crates/luwe-sdk-controls/src/view.rs` | `Control::bind`, `Control::bind_switch`, `View::update`, `View::update_switch`, `View::user_events`, GTK 4 widget rendering, revision checks and event revision capture (M-7, C-32, C-50). |
 | `crates/luwe-sdk-controls/src/extended_model.rs` | Extended models and events: `FieldStatus`, `TextareaModel`, `CheckboxModel`, `SliderModel`, `CollectionViewModel`, `FieldStateModel`, `ExtendedControlModel` and `ExtendedUserEvent`; validation, selection and step rules (C-45–C-48). |
 | `crates/luwe-sdk-controls/src/extended_view.rs` | `Control::bind_extended`, `ExtendedView::update`, `ExtendedEventStream`, extended GTK 4 rendering, focus/keyboard handling and event capture (C-45–C-49). |
 | `crates/luwe-sdk-controls/src/password.rs` | Dedicated secret-input binding (`PasswordBinding`), `PasswordModel`, `PasswordState`, `PasswordSubmission`, `PasswordError`, and exclusive `SecretValue` (C-47). |
@@ -136,6 +136,14 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
   off and `accent.action`/`action.foreground` when on; high contrast uses the
   GTK system Canvas/CanvasText and Highlight/HighlightText roles. RTL mirrors
   the knob direction and row order.
+- `Switch` state text comes from `Control::bind_switch` / `View::update_switch`
+  with an optional `SwitchStateLabels { on, off }` pair, shown verbatim for the
+  confirmed `checked` value. `None` and the legacy `Control::bind` /
+  `View::update` entries do not carry labels and show `On` / `Off`; a NUL or
+  all-whitespace entry rejects the whole bind or update with
+  `InvalidArgument`, leaving the bound snapshot, revision, focus and labels
+  intact. Label changes emit no event, work without the optional `localization`
+  feature and leave `status_text` stage copy unchanged.
 - Labels wrap at word or character boundaries and buttons wrap instead of
   ellipsizing; checkboxes wrap their label through a child label so long names
   stay readable at 200% text. RTL mirrors layout order and the slider track
@@ -318,11 +326,18 @@ closes the submitted revision until a higher revision reopens it.
 | AC-69 / TC-tech-69 Collection selection, sorting, view switching, menu targets and counts | `src/tests.rs` (`collection_selection_focus_navigation_and_menu_rules`), `tests/extended_display.rs` (`collection_scenario`) |
 | AC-70 / TC-tech-70 N2–N10 composition boundaries, focus return and zero events | `tests/extended_display.rs` (`combination_scenario`: N2 tabs, N3 breadcrumb, N4 menu/popover, N5 popover focus escape, N10 confirmation focus trap/restore); `tests/showcase_display.rs` (`showcase_composition_scenarios`: Shell N6–N9, Settings readback, Files wide/narrow N2–N5/N10/L2 and 360x640 200% Drawer) |
 | AC-71 / TC-tech-71 dedicated password entry, capability errors, exclusive SecretValue and no secret readback | controls `src/password.rs` tests (`rejects_negative_revision_and_incomplete_models`, `test_capability_flag_forces_unavailability`, `capability_loss_discards_the_candidate_without_advancing_revision`, `secret_value_is_redacted_and_borrows_bytes`, `wiping_clears_the_whole_allocated_buffer`, `secret_input_boundaries_reject_whole_edits`, `rejection_blocks_submit_until_a_valid_change_or_clear`, `clearing_candidate_keeps_host_error_reason_and_submission_closes_revision`, `accepted_update_discards_the_candidate_and_invalid_update_preserves_it`, `descriptions_never_include_the_candidate_and_replacement_zeroes_the_tail`, `view_ids_are_never_reused`), `tests/extended_display.rs` (`password_scenario`) |
+| AC-72 / TC-tech-72 switch state labels from explicit input, per-view isolation, locale independence, verbatim text, `None`/legacy fallback and unchanged status copy | controls `src/tests.rs` (`switch_state_label_uses_host_pair_or_defaults_to_english`, `switch_bind_and_update_validate_label_pairs_atomically`, `switch_label_updates_keep_state_and_clear_on_none_or_legacy_entry`, `switch_status_copy_is_independent_of_state_labels`), `tests/switch_labels_catalog.rs` (`renders_switch_labels_from_app_catalogs`: pinned CLDR/tzdb contexts and application-owned catalogs resolve the Chinese/English pairs, interleaved views stay isolated, missing Chinese message falls back to English source and requires the complete host pair, process-locale child reruns under `en_US`/`zh_CN`), `tests/switch_labels_display.rs` (`renders_switch_state_labels_from_host_input`: default-features consumer without localization or data package, direct labels, literal labels, legacy/`None` fallback, loading/confirmed copy, process-locale child) |
+| AC-73 / TC-tech-73 confirmed values, atomic rejection, reusable revisions, label-only updates, focus and zero events | controls `tests/switch_labels_display.rs` (`renders_switch_state_labels_from_host_input`: revision 10–18 sequence driven by real `Space`, pre-readback assertions, accessible checked, knob end, focus and event count), `src/tests.rs` (`switch_bind_and_update_validate_label_pairs_atomically`, `switch_label_updates_keep_state_and_clear_on_none_or_legacy_entry`) |
+| AC-74 / TC-tech-74 formal host checks the shared Switch through the C-50 entry | No developer unit test; `tests/switch_labels_display.rs` and `tests/switch_labels_catalog.rs` verify the SDK control contract only, and the installed Shell notification-center check remains the formal host acceptance evidence |
 
 Localization integration is optional: `cargo check -p luwe-sdk-controls
 --features localization` verifies the optional dependency and
 `localized_text` helper; a consumer that does not enable it builds and uses the
-controls without `luwe-sdk-locale`.
+controls without `luwe-sdk-locale`. `tests/switch_labels_catalog.rs` is the
+integration consumer that uses `luwe-sdk-locale` as a dev-dependency with
+generated pinned data staged at `/usr/share/luwe-sdk/data`;
+`tests/switch_labels_display.rs` exercises the default-features plain consumer
+without the localization crate or data package.
 
 ## Test-only data root injection
 

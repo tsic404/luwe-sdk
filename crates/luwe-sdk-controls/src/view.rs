@@ -15,7 +15,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
     AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus,
     ConfirmationDialog, ControlModel, Direction, DisplayTokens, Field, MessageBar, MessageSeverity,
-    NavigationGroup, SelectionList, Switch, Theme,
+    NavigationGroup, SelectionList, Switch, SwitchStateLabels, Theme,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +77,7 @@ pub(crate) struct ViewCore {
     accessibility: AccessibilityPreferences,
     revision: i64,
     sender: mpsc::Sender<UserEvent>,
+    switch_state_labels: Option<SwitchStateLabels>,
 }
 
 impl ViewCore {
@@ -86,6 +87,7 @@ impl ViewCore {
         accessibility: AccessibilityPreferences,
         revision: i64,
         sender: mpsc::Sender<UserEvent>,
+        switch_state_labels: Option<SwitchStateLabels>,
     ) -> Result<Self> {
         if revision < 0 {
             return Err(Error::new(
@@ -94,12 +96,16 @@ impl ViewCore {
             ));
         }
         model.validate()?;
+        if let Some(labels) = &switch_state_labels {
+            labels.validate()?;
+        }
         Ok(Self {
             model,
             tokens,
             accessibility,
             revision,
             sender,
+            switch_state_labels,
         })
     }
 
@@ -109,6 +115,7 @@ impl ViewCore {
         tokens: DisplayTokens,
         accessibility: AccessibilityPreferences,
         revision: i64,
+        switch_state_labels: Option<SwitchStateLabels>,
     ) -> Result<()> {
         if revision <= self.revision {
             return Err(Error::new(
@@ -117,10 +124,14 @@ impl ViewCore {
             ));
         }
         model.validate()?;
+        if let Some(labels) = &switch_state_labels {
+            labels.validate()?;
+        }
         self.model = model;
         self.tokens = tokens;
         self.accessibility = accessibility;
         self.revision = revision;
+        self.switch_state_labels = switch_state_labels;
         Ok(())
     }
 
@@ -132,6 +143,17 @@ impl ViewCore {
     #[cfg(test)]
     pub(crate) fn revision(&self) -> i64 {
         self.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_switch_label(&self) -> Option<&str> {
+        match &self.model {
+            ControlModel::Switch(model) => Some(switch_state_label(
+                model.checked,
+                self.switch_state_labels.as_ref(),
+            )),
+            _ => None,
+        }
     }
 
     pub(crate) fn emit(&self, action_id: &ActionId, kind: UserEventKind) {
@@ -173,6 +195,34 @@ impl Control {
         accessibility: AccessibilityPreferences,
         model_revision: i64,
     ) -> Result<View> {
+        Self::bind_with_switch_labels(model, tokens, accessibility, model_revision, None)
+    }
+
+    /// Creates a GTK view for a switch. `state_labels` supplies the text shown
+    /// for the confirmed `checked` value; `None` shows `On` / `Off`.
+    pub fn bind_switch(
+        model: Switch,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        state_labels: Option<SwitchStateLabels>,
+    ) -> Result<View> {
+        Self::bind_with_switch_labels(
+            ControlModel::Switch(model),
+            tokens,
+            accessibility,
+            model_revision,
+            state_labels,
+        )
+    }
+
+    fn bind_with_switch_labels(
+        model: ControlModel,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        switch_state_labels: Option<SwitchStateLabels>,
+    ) -> Result<View> {
         if !gtk4::is_initialized() {
             return Err(Error::new(
                 ErrorCode::ResourceUnavailable,
@@ -180,7 +230,14 @@ impl Control {
             ));
         }
         let (sender, receiver) = mpsc::channel();
-        let core = ViewCore::bind(model, tokens, accessibility, model_revision, sender)?;
+        let core = ViewCore::bind(
+            model,
+            tokens,
+            accessibility,
+            model_revision,
+            sender,
+            switch_state_labels,
+        )?;
         install_css();
         let state = Arc::new(Mutex::new(core));
         let root = GtkBox::new(Orientation::Vertical, 8);
@@ -259,11 +316,47 @@ impl View {
         accessibility: AccessibilityPreferences,
         model_revision: i64,
     ) -> Result<()> {
+        self.update_with_switch_labels(model, tokens, accessibility, model_revision, None)
+    }
+
+    /// Applies a new switch snapshot and host-supplied state labels. `None`
+    /// clears previous labels and shows `On` / `Off`.
+    pub fn update_switch(
+        &mut self,
+        model: Switch,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        state_labels: Option<SwitchStateLabels>,
+    ) -> Result<()> {
+        self.update_with_switch_labels(
+            ControlModel::Switch(model),
+            tokens,
+            accessibility,
+            model_revision,
+            state_labels,
+        )
+    }
+
+    fn update_with_switch_labels(
+        &mut self,
+        model: ControlModel,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        switch_state_labels: Option<SwitchStateLabels>,
+    ) -> Result<()> {
         let previous_was_dialog = matches!(self.model(), ControlModel::ConfirmationDialog(_));
         let focused_key = find_focused_key(&self.root);
         {
             let mut state = self.lock();
-            state.update(model, tokens, accessibility, model_revision)?;
+            state.update(
+                model,
+                tokens,
+                accessibility,
+                model_revision,
+                switch_state_labels,
+            )?;
         }
         if matches!(self.model(), ControlModel::ConfirmationDialog(_)) {
             if !previous_was_dialog {
@@ -523,12 +616,13 @@ fn render(
     modal: &ModalRef,
     previous_was_dialog: bool,
 ) {
-    let (model, tokens, accessibility) = {
+    let (model, tokens, accessibility, switch_state_labels) = {
         let core = state.lock().unwrap_or_else(|poison| poison.into_inner());
         (
             core.model.clone(),
             core.tokens.clone(),
             core.accessibility.clone(),
+            core.switch_state_labels.clone(),
         )
     };
     // The tree is rebuilt on every update, so remember where focus was and
@@ -538,7 +632,7 @@ fn render(
         root.remove(&child);
     }
     apply_presentation(root, &model, &tokens, &accessibility);
-    let content = build_content(&model, sink);
+    let content = build_content_with_switch_labels(&model, sink, switch_state_labels.as_ref());
     root.append(&content);
     let trigger = if previous_was_dialog {
         modal.borrow_mut().trigger_focus.take()
@@ -610,11 +704,19 @@ pub(crate) fn model_accessible_name(model: &ControlModel) -> String {
 }
 
 pub(crate) fn build_content(model: &ControlModel, sink: &Arc<dyn EventSink>) -> GtkBox {
+    build_content_with_switch_labels(model, sink, None)
+}
+
+pub(crate) fn build_content_with_switch_labels(
+    model: &ControlModel,
+    sink: &Arc<dyn EventSink>,
+    switch_state_labels: Option<&SwitchStateLabels>,
+) -> GtkBox {
     match model {
         ControlModel::NavigationGroup(model) => build_navigation(model, sink),
         ControlModel::Button(model) => build_button(model, sink),
         ControlModel::SelectionList(model) => build_selection(model, sink),
-        ControlModel::Switch(model) => build_switch(model, sink),
+        ControlModel::Switch(model) => build_switch(model, sink, switch_state_labels),
         ControlModel::Field(model) => build_field(model, sink),
         ControlModel::MessageBar(model) => build_message_bar(model, sink),
         ControlModel::ConfirmationDialog(model) => build_confirmation(model, sink),
@@ -750,11 +852,12 @@ pub(crate) struct SwitchPalette {
     pub knob: SwitchColor,
 }
 
-pub(crate) fn switch_state_label(checked: bool) -> &'static str {
-    if checked {
-        "On"
-    } else {
-        "Off"
+pub(crate) fn switch_state_label(checked: bool, state_labels: Option<&SwitchStateLabels>) -> &str {
+    match state_labels {
+        Some(labels) if checked => &labels.on,
+        Some(labels) => &labels.off,
+        None if checked => "On",
+        None => "Off",
     }
 }
 
@@ -832,7 +935,11 @@ pub(crate) fn switch_css() -> String {
     css
 }
 
-fn build_switch(model: &Switch, sink: &Arc<dyn EventSink>) -> GtkBox {
+fn build_switch(
+    model: &Switch,
+    sink: &Arc<dyn EventSink>,
+    state_labels: Option<&SwitchStateLabels>,
+) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     let button = GtkButton::new();
     button.set_widget_name(&focus_key("action", model.action_id.as_str()));
@@ -858,7 +965,7 @@ fn build_switch(model: &Switch, sink: &Arc<dyn EventSink>) -> GtkBox {
     let label = text_label(&model.label);
     label.set_hexpand(true);
     label.set_valign(gtk4::Align::Center);
-    let state_label = Label::new(Some(switch_state_label(model.checked)));
+    let state_label = Label::new(Some(switch_state_label(model.checked, state_labels)));
     state_label.set_valign(gtk4::Align::Center);
     let track = gtk4::Fixed::new();
     track.add_css_class("luwe-switch-track");

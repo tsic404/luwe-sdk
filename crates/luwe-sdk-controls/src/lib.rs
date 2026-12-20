@@ -22,7 +22,7 @@ pub use model::{
     AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus, Button,
     ConfirmationDialog, ControlId, ControlModel, Direction, DisplayTokens, Field, MessageBar,
     MessageSeverity, NavigationGroup, NavigationItem, SelectionList, SelectionOption, Switch,
-    Theme,
+    SwitchStateLabels, Theme,
 };
 pub use password::{
     PasswordBinding, PasswordError, PasswordErrorCode, PasswordModel, PasswordState,
