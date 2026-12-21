@@ -12,8 +12,8 @@
 | `crates/luwe-sdk-locale/src/catalog.rs` | `CatalogBundle::load`/`translate`, per-message fallback, diagnostics, typed arguments (M-8, C-33–C-35, C-37). |
 | `crates/luwe-sdk-locale/src/data.rs` | Fixed data root discovery, manifest and SHA-256 verification, cached ICU4X blob providers, pinned percent/currency table and cardinals, tzdb pack parsing (M-10, C-38, C-39). |
 | `crates/luwe-sdk-locale/src/version.rs` | `Library::version()` metadata (C-38). |
-| `crates/luwe-sdk-controls/src/model.rs` | Host-owned control models, availability/business status, display tokens, accessibility preferences and `SwitchStateLabels` (M-7, C-26–C-31, C-50, C-58). |
-| `crates/luwe-sdk-controls/src/view.rs` | `Control::bind`, `Control::bind_switch`, `View::update`, `View::update_switch`, `View::user_events`, GTK 4 widget rendering, revision checks and event revision capture (M-7, C-32, C-50). |
+| `crates/luwe-sdk-controls/src/model.rs` | Host-owned control models, availability/business status, display tokens, accessibility preferences, `SwitchStateLabels`, `ButtonIcon`, `NavigationItemIcon` and symbolic icon name validation (M-7, C-26–C-31, C-50, C-52, C-58). |
+| `crates/luwe-sdk-controls/src/view.rs` | `Control::bind`, `Control::bind_switch`, `Control::bind_button`, `Control::bind_navigation_group`, `View::update`, `View::update_switch`, `View::update_button`, `View::update_navigation_group`, `View::user_events`, GTK 4 widget rendering, revision checks and event revision capture (M-7, C-32, C-50, C-52). |
 | `crates/luwe-sdk-controls/src/extended_model.rs` | Extended models and events: `FieldStatus`, `TextareaModel`, `CheckboxModel`, `SliderModel`, `CollectionViewModel`, `FieldStateModel`, `ExtendedControlModel` and `ExtendedUserEvent`; validation, selection and step rules (C-45–C-48). |
 | `crates/luwe-sdk-controls/src/extended_view.rs` | `Control::bind_extended`, `ExtendedView::update`, `ExtendedEventStream`, extended GTK 4 rendering, focus/keyboard handling and event capture (C-45–C-49). |
 | `crates/luwe-sdk-controls/src/password.rs` | Dedicated secret-input binding (`PasswordBinding`), `PasswordModel`, `PasswordState`, `PasswordSubmission`, `PasswordError`, and exclusive `SecretValue` (C-47). |
@@ -144,6 +144,26 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
   `InvalidArgument`, leaving the bound snapshot, revision, focus and labels
   intact. Label changes emit no event, work without the optional `localization`
   feature and leave `status_text` stage copy unchanged.
+- `Button` and `NavigationGroup` icons come from `Control::bind_button` /
+  `View::update_button` (`Option<ButtonIcon>`) and
+  `Control::bind_navigation_group` / `View::update_navigation_group`
+  (`&[NavigationItemIcon]`, keyed by the existing stable
+  `NavigationItem::target_id`). Names are ASCII symbolic icon names of at most
+  128 bytes, starting with a lowercase letter or digit, using only lowercase
+  letters, digits and hyphens, and ending in `-symbolic`; paths, URIs, unknown
+  item IDs, duplicate associations and invalid names reject the whole bind or
+  update with `InvalidArgument` while keeping the bound snapshot, revision,
+  focus, icons and event queue unchanged. The icon is resolved on each render
+  from the current GTK icon theme and host-registered local resources through
+  `GtkImage::from_icon_name`; a missing asset falls back to the label. Each
+  icon, decorative layout box and visual label is a `Presentation` node inside
+  the existing button or row, so the operation keeps one hit area, one
+  accessible operation node, one focus stop and the original activation event.
+  Navigation hit rows enforce a 48×48 minimum size independent of host width,
+  and expose the host-confirmed current page as the `Selected` accessible
+  state on the same named row node. `None`, an empty association list, or the
+  legacy `Control::bind` / `View::update` entries clear previous icons instead
+  of inheriting them.
 - Labels wrap at word or character boundaries and buttons wrap instead of
   ellipsizing; checkboxes wrap their label through a child label so long names
   stay readable at 200% text. RTL mirrors layout order and the slider track
@@ -329,6 +349,7 @@ closes the submitted revision until a higher revision reopens it.
 | AC-72 / TC-tech-72 switch state labels from explicit input, per-view isolation, locale independence, verbatim text, `None`/legacy fallback and unchanged status copy | controls `src/tests.rs` (`switch_state_label_uses_host_pair_or_defaults_to_english`, `switch_bind_and_update_validate_label_pairs_atomically`, `switch_label_updates_keep_state_and_clear_on_none_or_legacy_entry`, `switch_status_copy_is_independent_of_state_labels`), `tests/switch_labels_catalog.rs` (`renders_switch_labels_from_app_catalogs`: pinned CLDR/tzdb contexts and application-owned catalogs resolve the Chinese/English pairs, interleaved views stay isolated, missing Chinese message falls back to English source and requires the complete host pair, process-locale child reruns under `en_US`/`zh_CN`), `tests/switch_labels_display.rs` (`renders_switch_state_labels_from_host_input`: default-features consumer without localization or data package, direct labels, literal labels, legacy/`None` fallback, loading/confirmed copy, process-locale child) |
 | AC-73 / TC-tech-73 confirmed values, atomic rejection, reusable revisions, label-only updates, focus and zero events | controls `tests/switch_labels_display.rs` (`renders_switch_state_labels_from_host_input`: revision 10–18 sequence driven by real `Space`, pre-readback assertions, accessible checked, knob end, focus and event count), `src/tests.rs` (`switch_bind_and_update_validate_label_pairs_atomically`, `switch_label_updates_keep_state_and_clear_on_none_or_legacy_entry`) |
 | AC-74 / TC-tech-74 formal host checks the shared Switch through the C-50 entry | No developer unit test; `tests/switch_labels_display.rs` and `tests/switch_labels_catalog.rs` verify the SDK control contract only, and the installed Shell notification-center check remains the formal host acceptance evidence |
+| AC-75 / TC-tech-75 optional symbolic icons for Button and NavigationGroup, mapping by item ID, missing asset fallback, atomic rejection/reuse and unchanged legacy semantics | controls `src/tests.rs` (`symbolic_icon_names_follow_the_grammar_and_byte_limit`, `button_icon_bindings_validate_and_replace_atomically`, `navigation_item_icons_bind_by_item_id_and_reject_whole_updates`, `legacy_button_and_navigation_structs_keep_their_original_fields`), `tests/icon_display.rs` (`renders_optional_symbolic_icons_without_changing_legacy_semantics`: real GTK 4 host under Xvfb with an installed `folder-symbolic`-inheriting test theme, registered `folder-symbolic`, absent and restored icon assets, 128-byte compliant names, invalid path/no-suffix/129-byte names, unknown and duplicate item IDs, icon/label/keyboard activation, disabled reason, current marker, RTL mirroring, actual accessible tree for icon/no-icon/fallback/disabled states, explicit icon removal, unread-event preservation, and narrow-host 48×48 row measurement) |
 
 Localization integration is optional: `cargo check -p luwe-sdk-controls
 --features localization` verifies the optional dependency and

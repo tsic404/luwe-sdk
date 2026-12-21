@@ -94,6 +94,54 @@ pub struct Button {
     pub direction: Direction,
 }
 
+/// Host-supplied symbolic icon for a `Button`. The name is resolved from the
+/// current GTK icon theme on bind/update; colours, materials and arbitrary
+/// images are not part of this model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ButtonIcon {
+    pub name: String,
+}
+
+/// Associates one host-supplied symbolic icon with an existing
+/// `NavigationItem`, keyed by the item's stable `target_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationItemIcon {
+    pub target_id: ActionId,
+    pub name: String,
+}
+
+pub(crate) const MAX_SYMBOLIC_ICON_NAME_BYTES: usize = 128;
+
+impl ButtonIcon {
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_symbolic_icon_name(&self.name)
+    }
+}
+
+impl NavigationItemIcon {
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_symbolic_icon_name(&self.name)
+    }
+}
+
+pub(crate) fn validate_symbolic_icon_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    let first_ok = bytes.len() <= MAX_SYMBOLIC_ICON_NAME_BYTES
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let body_ok = bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-');
+    if !(first_ok && body_ok && name.ends_with("-symbolic")) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "icon name must be at most 128 ASCII bytes, start with a lowercase letter or digit, contain only lowercase letters, digits or hyphens, and end with `-symbolic`",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionOption {
     pub value: String,

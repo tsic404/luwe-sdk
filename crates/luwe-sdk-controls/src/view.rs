@@ -13,9 +13,10 @@ use gtk4::{
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
-    AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus,
-    ConfirmationDialog, ControlModel, Direction, DisplayTokens, Field, MessageBar, MessageSeverity,
-    NavigationGroup, SelectionList, Switch, SwitchStateLabels, Theme,
+    AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus, Button,
+    ButtonIcon, ConfirmationDialog, ControlModel, Direction, DisplayTokens, Field, MessageBar,
+    MessageSeverity, NavigationGroup, NavigationItemIcon, SelectionList, Switch, SwitchStateLabels,
+    Theme,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,89 @@ impl EventStream {
     }
 }
 
+/// Optional presentation inputs that do not live on the legacy control
+/// structs, so existing consumers keep compiling unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum ViewExtras {
+    #[default]
+    None,
+    SwitchLabels(Option<SwitchStateLabels>),
+    ButtonIcon(Option<ButtonIcon>),
+    NavigationIcons(Vec<NavigationItemIcon>),
+}
+
+impl ViewExtras {
+    pub(crate) fn validate(&self, model: &ControlModel) -> Result<()> {
+        match self {
+            ViewExtras::None => Ok(()),
+            ViewExtras::SwitchLabels(labels) => {
+                labels.as_ref().map_or(Ok(()), SwitchStateLabels::validate)
+            }
+            ViewExtras::ButtonIcon(icon) => {
+                if !matches!(model, ControlModel::Button(_)) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "a button icon requires a button model",
+                    ));
+                }
+                icon.as_ref().map_or(Ok(()), ButtonIcon::validate)
+            }
+            ViewExtras::NavigationIcons(icons) => {
+                let ControlModel::NavigationGroup(group) = model else {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "navigation item icons require a navigation group model",
+                    ));
+                };
+                let mut associated = std::collections::HashSet::new();
+                for icon in icons {
+                    icon.validate()?;
+                    if !group
+                        .items
+                        .iter()
+                        .any(|item| item.target_id == icon.target_id)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            "an icon association references an unknown navigation item",
+                        ));
+                    }
+                    if !associated.insert(&icon.target_id) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            "each navigation item may carry at most one icon",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn switch_labels(&self) -> Option<&SwitchStateLabels> {
+        match self {
+            ViewExtras::SwitchLabels(labels) => labels.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn button_icon(&self) -> Option<&ButtonIcon> {
+        match self {
+            ViewExtras::ButtonIcon(icon) => icon.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn navigation_icon(&self, target_id: &ActionId) -> Option<&NavigationItemIcon> {
+        match self {
+            ViewExtras::NavigationIcons(icons) => {
+                icons.iter().find(|icon| &icon.target_id == target_id)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ViewCore {
     model: ControlModel,
@@ -77,7 +161,7 @@ pub(crate) struct ViewCore {
     accessibility: AccessibilityPreferences,
     revision: i64,
     sender: mpsc::Sender<UserEvent>,
-    switch_state_labels: Option<SwitchStateLabels>,
+    extras: ViewExtras,
 }
 
 impl ViewCore {
@@ -87,7 +171,7 @@ impl ViewCore {
         accessibility: AccessibilityPreferences,
         revision: i64,
         sender: mpsc::Sender<UserEvent>,
-        switch_state_labels: Option<SwitchStateLabels>,
+        extras: ViewExtras,
     ) -> Result<Self> {
         if revision < 0 {
             return Err(Error::new(
@@ -96,16 +180,14 @@ impl ViewCore {
             ));
         }
         model.validate()?;
-        if let Some(labels) = &switch_state_labels {
-            labels.validate()?;
-        }
+        extras.validate(&model)?;
         Ok(Self {
             model,
             tokens,
             accessibility,
             revision,
             sender,
-            switch_state_labels,
+            extras,
         })
     }
 
@@ -115,7 +197,7 @@ impl ViewCore {
         tokens: DisplayTokens,
         accessibility: AccessibilityPreferences,
         revision: i64,
-        switch_state_labels: Option<SwitchStateLabels>,
+        extras: ViewExtras,
     ) -> Result<()> {
         if revision <= self.revision {
             return Err(Error::new(
@@ -124,14 +206,12 @@ impl ViewCore {
             ));
         }
         model.validate()?;
-        if let Some(labels) = &switch_state_labels {
-            labels.validate()?;
-        }
+        extras.validate(&model)?;
         self.model = model;
         self.tokens = tokens;
         self.accessibility = accessibility;
         self.revision = revision;
-        self.switch_state_labels = switch_state_labels;
+        self.extras = extras;
         Ok(())
     }
 
@@ -150,8 +230,27 @@ impl ViewCore {
         match &self.model {
             ControlModel::Switch(model) => Some(switch_state_label(
                 model.checked,
-                self.switch_state_labels.as_ref(),
+                self.extras.switch_labels(),
             )),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_button_icon(&self) -> Option<&str> {
+        match &self.model {
+            ControlModel::Button(_) => self.extras.button_icon().map(|icon| icon.name.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_navigation_icon(&self, target_id: &ActionId) -> Option<&str> {
+        match &self.model {
+            ControlModel::NavigationGroup(_) => self
+                .extras
+                .navigation_icon(target_id)
+                .map(|icon| icon.name.as_str()),
             _ => None,
         }
     }
@@ -195,7 +294,13 @@ impl Control {
         accessibility: AccessibilityPreferences,
         model_revision: i64,
     ) -> Result<View> {
-        Self::bind_with_switch_labels(model, tokens, accessibility, model_revision, None)
+        Self::bind_with_extras(
+            model,
+            tokens,
+            accessibility,
+            model_revision,
+            ViewExtras::None,
+        )
     }
 
     /// Creates a GTK view for a switch. `state_labels` supplies the text shown
@@ -207,21 +312,59 @@ impl Control {
         model_revision: i64,
         state_labels: Option<SwitchStateLabels>,
     ) -> Result<View> {
-        Self::bind_with_switch_labels(
+        Self::bind_with_extras(
             ControlModel::Switch(model),
             tokens,
             accessibility,
             model_revision,
-            state_labels,
+            ViewExtras::SwitchLabels(state_labels),
         )
     }
 
-    fn bind_with_switch_labels(
+    /// Creates a GTK view for a button with an optional host-supplied symbolic
+    /// icon. `icon` is resolved from the current GTK icon theme; `None` shows
+    /// the label alone.
+    pub fn bind_button(
+        model: Button,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        icon: Option<ButtonIcon>,
+    ) -> Result<View> {
+        Self::bind_with_extras(
+            ControlModel::Button(model),
+            tokens,
+            accessibility,
+            model_revision,
+            ViewExtras::ButtonIcon(icon),
+        )
+    }
+
+    /// Creates a GTK view for a navigation group whose items may carry
+    /// symbolic icons. Each association names an existing item by its stable
+    /// `target_id`; items without an association show no icon.
+    pub fn bind_navigation_group(
+        model: NavigationGroup,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        icons: &[NavigationItemIcon],
+    ) -> Result<View> {
+        Self::bind_with_extras(
+            ControlModel::NavigationGroup(model),
+            tokens,
+            accessibility,
+            model_revision,
+            ViewExtras::NavigationIcons(icons.to_vec()),
+        )
+    }
+
+    fn bind_with_extras(
         model: ControlModel,
         tokens: DisplayTokens,
         accessibility: AccessibilityPreferences,
         model_revision: i64,
-        switch_state_labels: Option<SwitchStateLabels>,
+        extras: ViewExtras,
     ) -> Result<View> {
         if !gtk4::is_initialized() {
             return Err(Error::new(
@@ -230,14 +373,7 @@ impl Control {
             ));
         }
         let (sender, receiver) = mpsc::channel();
-        let core = ViewCore::bind(
-            model,
-            tokens,
-            accessibility,
-            model_revision,
-            sender,
-            switch_state_labels,
-        )?;
+        let core = ViewCore::bind(model, tokens, accessibility, model_revision, sender, extras)?;
         install_css();
         let state = Arc::new(Mutex::new(core));
         let root = GtkBox::new(Orientation::Vertical, 8);
@@ -316,7 +452,13 @@ impl View {
         accessibility: AccessibilityPreferences,
         model_revision: i64,
     ) -> Result<()> {
-        self.update_with_switch_labels(model, tokens, accessibility, model_revision, None)
+        self.update_with_extras(
+            model,
+            tokens,
+            accessibility,
+            model_revision,
+            ViewExtras::None,
+        )
     }
 
     /// Applies a new switch snapshot and host-supplied state labels. `None`
@@ -329,34 +471,66 @@ impl View {
         model_revision: i64,
         state_labels: Option<SwitchStateLabels>,
     ) -> Result<()> {
-        self.update_with_switch_labels(
+        self.update_with_extras(
             ControlModel::Switch(model),
             tokens,
             accessibility,
             model_revision,
-            state_labels,
+            ViewExtras::SwitchLabels(state_labels),
         )
     }
 
-    fn update_with_switch_labels(
+    /// Applies a new button snapshot with an optional symbolic icon. `None`
+    /// clears any previous icon and shows the label alone.
+    pub fn update_button(
+        &mut self,
+        model: Button,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        icon: Option<ButtonIcon>,
+    ) -> Result<()> {
+        self.update_with_extras(
+            ControlModel::Button(model),
+            tokens,
+            accessibility,
+            model_revision,
+            ViewExtras::ButtonIcon(icon),
+        )
+    }
+
+    /// Applies a new navigation group snapshot and its item icon
+    /// associations. An empty slice clears all previous icons.
+    pub fn update_navigation_group(
+        &mut self,
+        model: NavigationGroup,
+        tokens: DisplayTokens,
+        accessibility: AccessibilityPreferences,
+        model_revision: i64,
+        icons: &[NavigationItemIcon],
+    ) -> Result<()> {
+        self.update_with_extras(
+            ControlModel::NavigationGroup(model),
+            tokens,
+            accessibility,
+            model_revision,
+            ViewExtras::NavigationIcons(icons.to_vec()),
+        )
+    }
+
+    fn update_with_extras(
         &mut self,
         model: ControlModel,
         tokens: DisplayTokens,
         accessibility: AccessibilityPreferences,
         model_revision: i64,
-        switch_state_labels: Option<SwitchStateLabels>,
+        extras: ViewExtras,
     ) -> Result<()> {
         let previous_was_dialog = matches!(self.model(), ControlModel::ConfirmationDialog(_));
         let focused_key = find_focused_key(&self.root);
         {
             let mut state = self.lock();
-            state.update(
-                model,
-                tokens,
-                accessibility,
-                model_revision,
-                switch_state_labels,
-            )?;
+            state.update(model, tokens, accessibility, model_revision, extras)?;
         }
         if matches!(self.model(), ControlModel::ConfirmationDialog(_)) {
             if !previous_was_dialog {
@@ -616,13 +790,13 @@ fn render(
     modal: &ModalRef,
     previous_was_dialog: bool,
 ) {
-    let (model, tokens, accessibility, switch_state_labels) = {
+    let (model, tokens, accessibility, extras) = {
         let core = state.lock().unwrap_or_else(|poison| poison.into_inner());
         (
             core.model.clone(),
             core.tokens.clone(),
             core.accessibility.clone(),
-            core.switch_state_labels.clone(),
+            core.extras.clone(),
         )
     };
     // The tree is rebuilt on every update, so remember where focus was and
@@ -632,7 +806,7 @@ fn render(
         root.remove(&child);
     }
     apply_presentation(root, &model, &tokens, &accessibility);
-    let content = build_content_with_switch_labels(&model, sink, switch_state_labels.as_ref());
+    let content = build_content_with_extras(&model, sink, &extras);
     root.append(&content);
     let trigger = if previous_was_dialog {
         modal.borrow_mut().trigger_focus.take()
@@ -704,19 +878,19 @@ pub(crate) fn model_accessible_name(model: &ControlModel) -> String {
 }
 
 pub(crate) fn build_content(model: &ControlModel, sink: &Arc<dyn EventSink>) -> GtkBox {
-    build_content_with_switch_labels(model, sink, None)
+    build_content_with_extras(model, sink, &ViewExtras::None)
 }
 
-pub(crate) fn build_content_with_switch_labels(
+pub(crate) fn build_content_with_extras(
     model: &ControlModel,
     sink: &Arc<dyn EventSink>,
-    switch_state_labels: Option<&SwitchStateLabels>,
+    extras: &ViewExtras,
 ) -> GtkBox {
     match model {
-        ControlModel::NavigationGroup(model) => build_navigation(model, sink),
-        ControlModel::Button(model) => build_button(model, sink),
+        ControlModel::NavigationGroup(model) => build_navigation(model, sink, extras),
+        ControlModel::Button(model) => build_button(model, sink, extras.button_icon()),
         ControlModel::SelectionList(model) => build_selection(model, sink),
-        ControlModel::Switch(model) => build_switch(model, sink, switch_state_labels),
+        ControlModel::Switch(model) => build_switch(model, sink, extras.switch_labels()),
         ControlModel::Field(model) => build_field(model, sink),
         ControlModel::MessageBar(model) => build_message_bar(model, sink),
         ControlModel::ConfirmationDialog(model) => build_confirmation(model, sink),
@@ -747,6 +921,18 @@ pub(crate) fn wrapped_button(text: &str) -> GtkButton {
     button
 }
 
+fn decorative_label(text: &str) -> Label {
+    let label = text_label(text);
+    label.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    label
+}
+
+fn decorative_box(orientation: Orientation, spacing: i32) -> GtkBox {
+    let content = GtkBox::new(orientation, spacing);
+    content.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    content
+}
+
 pub(crate) fn helper_label(text: &str) -> Label {
     let label = text_label(text);
     label.add_css_class("luwe-secondary");
@@ -775,9 +961,32 @@ pub(crate) fn heading_label(text: &str) -> GtkBox {
     heading
 }
 
-fn build_button(model: &crate::model::Button, sink: &Arc<dyn EventSink>) -> GtkBox {
+fn build_button(model: &Button, sink: &Arc<dyn EventSink>, icon: Option<&ButtonIcon>) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
-    let button = wrapped_button(&model.label);
+    let button = match icon.and_then(|icon| resolved_icon_widget(&icon.name)) {
+        Some(image) => {
+            let content = decorative_box(Orientation::Horizontal, 8);
+            content.set_direction(match model.direction {
+                Direction::Ltr => TextDirection::Ltr,
+                Direction::Rtl => TextDirection::Rtl,
+            });
+            content.append(&image);
+            content.append(&decorative_label(&model.label));
+            let button = GtkButton::new();
+            button.set_child(Some(&content));
+            button
+        }
+        None => {
+            let button = wrapped_button(&model.label);
+            if let Some(child) = button.child() {
+                if let Ok(label) = child.downcast::<Label>() {
+                    label.set_accessible_role(gtk4::AccessibleRole::Presentation);
+                    button.reset_relation(gtk4::AccessibleRelation::LabelledBy);
+                }
+            }
+            button
+        }
+    };
     button.set_widget_name(&focus_key("action", model.action_id.as_str()));
     button.set_sensitive(matches!(model.availability, Availability::Enabled));
     if let Some(reason) = availability_reason(&model.availability) {
@@ -799,6 +1008,23 @@ fn build_button(model: &crate::model::Button, sink: &Arc<dyn EventSink>) -> GtkB
     });
     container.append(&button);
     container
+}
+
+const ICON_PIXEL_SIZE: i32 = 18;
+
+/// Resolves a host icon name against the current GTK icon theme. A missing
+/// asset renders nothing so the control falls back to its label.
+fn resolved_icon_widget(name: &str) -> Option<gtk4::Image> {
+    let display = gtk4::gdk::Display::default()?;
+    let theme = gtk4::IconTheme::for_display(&display);
+    if !theme.has_icon(name) {
+        return None;
+    }
+    let image = gtk4::Image::from_icon_name(name);
+    image.set_pixel_size(ICON_PIXEL_SIZE);
+    image.set_can_focus(false);
+    image.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    Some(image)
 }
 
 const SWITCH_TRACK_WIDTH: f64 = 40.0;
@@ -1113,7 +1339,11 @@ fn build_field(model: &Field, sink: &Arc<dyn EventSink>) -> GtkBox {
     container
 }
 
-fn build_navigation(model: &NavigationGroup, sink: &Arc<dyn EventSink>) -> GtkBox {
+fn build_navigation(
+    model: &NavigationGroup,
+    sink: &Arc<dyn EventSink>,
+    extras: &ViewExtras,
+) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 4);
     container.add_css_class("luwe-navigation");
     container.append(&heading_label(&model.name));
@@ -1124,21 +1354,42 @@ fn build_navigation(model: &NavigationGroup, sink: &Arc<dyn EventSink>) -> GtkBo
     list.set_activate_on_single_click(false);
     for item in &model.items {
         let row = gtk4::ListBoxRow::new();
-        let row_content = GtkBox::new(Orientation::Horizontal, 4);
+        let row_content = decorative_box(Orientation::Horizontal, 4);
+        row_content.set_direction(match model.direction {
+            Direction::Ltr => TextDirection::Ltr,
+            Direction::Rtl => TextDirection::Rtl,
+        });
         let current = model.current.as_ref() == Some(&item.target_id);
         if current {
             row_content.add_css_class("luwe-current");
         }
         let marker = if current { "\u{2022} " } else { "" };
-        row_content.append(&text_label(&format!("{marker}{}", item.label)));
+        if let Some(icon) = extras.navigation_icon(&item.target_id) {
+            if let Some(image) = resolved_icon_widget(&icon.name) {
+                row_content.append(&image);
+            }
+        }
+        row_content.append(&decorative_label(&format!("{marker}{}", item.label)));
         row.set_child(Some(&row_content));
         row.set_widget_name(&focus_key("action", item.target_id.as_str()));
         row.set_activatable(matches!(item.availability, Availability::Enabled));
         row.set_sensitive(matches!(item.availability, Availability::Enabled));
+        row.set_size_request(48, 48);
+        row.update_property(&[Property::Label(&item.label)]);
         if let Some(reason) = availability_reason(&item.availability) {
             row.set_tooltip_text(Some(reason));
             row.update_property(&[Property::Description(reason)]);
         }
+        // The visual current marker lives in the Presentation label, so the
+        // named row exposes the host-confirmed current page as Selected.
+        // GtkListBox resets SELECTED on non-selectable rows when rooted, so
+        // re-apply it after the root change lands.
+        row.update_state(&[State::Selected(Some(current))]);
+        row.connect_root_notify(move |row| {
+            if row.root().is_some() {
+                row.update_state(&[State::Selected(Some(current))]);
+            }
+        });
         let action = item.target_id.clone();
         let shared = Arc::clone(sink);
         row.connect_activate(move |_| {
@@ -1342,6 +1593,7 @@ const CSS: &str = r#"
   background-color: transparent;
   color: #1B1B1F;
   min-height: 48px;
+  min-width: 48px;
   padding: 8px;
   border-radius: 8px;
 }
@@ -1448,6 +1700,7 @@ const CSS: &str = r#"
   background-color: transparent;
   color: #F5F5F5;
   min-height: 48px;
+  min-width: 48px;
   padding: 8px;
   border-radius: 8px;
 }
@@ -1548,6 +1801,7 @@ const CSS: &str = r#"
   background-color: transparent;
   color: @theme_fg_color;
   min-height: 48px;
+  min-width: 48px;
   padding: 8px;
   border: 2px solid transparent;
 }
