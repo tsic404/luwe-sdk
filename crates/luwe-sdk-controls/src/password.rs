@@ -83,7 +83,7 @@ pub struct PasswordModel {
 }
 
 impl PasswordModel {
-    fn validate(&self) -> Result<(), PasswordError> {
+    pub fn validate(&self) -> Result<(), PasswordError> {
         validate_identifier(self.field_id.as_str(), "field_id")?;
         validate_identifier(self.submit_action_id.as_str(), "submit_action_id")?;
         validate_required_text(&self.name, "name")?;
@@ -170,7 +170,9 @@ pub struct SecretValue {
 }
 
 impl SecretValue {
-    fn from_bytes(bytes: Vec<u8>) -> Self {
+    /// Builds a one-time secret payload from an already validated secure input
+    /// source. Used by runtime adapters that own the protected buffer.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
 

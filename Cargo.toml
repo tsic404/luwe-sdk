@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/luwe-sdk-locale", "crates/luwe-sdk-controls"]
+members = ["crates/luwe-sdk-locale", "crates/luwe-sdk-controls", "crates/luwe-sdk"]
 resolver = "2"
 exclude = ["examples/headless_consumer", "examples/graphical_consumer"]
 

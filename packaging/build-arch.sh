@@ -17,16 +17,38 @@ for tool in makepkg repo-add python3 cargo sha256sum; do
     }
 done
 
-VERSION=$(python3 - "$ROOT/crates/luwe-sdk-locale/Cargo.toml" <<'PY'
-import sys, tomllib
-print(tomllib.load(open(sys.argv[1], 'rb'))['package']['version'])
+python3 - "$ROOT" <<'PY'
+import os, sys, tomllib
+
+root = sys.argv[1]
+pkgbuild = open(os.path.join(root, "packaging", "PKGBUILD"), encoding="utf-8").read()
+
+def pkgbuild_value(key):
+    for line in pkgbuild.splitlines():
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1].strip()
+    raise SystemExit(f"PKGBUILD misses {key}")
+
+def crate_version(crate):
+    path = os.path.join(root, "crates", crate, "Cargo.toml")
+    return tomllib.load(open(path, "rb"))["package"]["version"]
+
+failures = []
+for crate, key in (
+    ("luwe-sdk", "pkgver"),
+    ("luwe-sdk-locale", "_locale_ver"),
+    ("luwe-sdk-controls", "_controls_ver"),
+    ("luwe-sdk", "_sdk_ver"),
+):
+    expected = pkgbuild_value(key)
+    actual = crate_version(crate)
+    if actual != expected:
+        failures.append(f"PKGBUILD {key} {expected} differs from {crate} crate version {actual}")
+if failures:
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    raise SystemExit(1)
 PY
-)
-PKGBUILD_VERSION=$(sed -n 's/^pkgver=//p' "$ROOT/packaging/PKGBUILD")
-if [[ "$VERSION" != "$PKGBUILD_VERSION" ]]; then
-    echo "PKGBUILD pkgver $PKGBUILD_VERSION differs from crate version $VERSION" >&2
-    exit 1
-fi
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)

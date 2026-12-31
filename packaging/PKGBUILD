@@ -5,7 +5,7 @@
 # from the pinned ICU4X/CLDR sources, so the packages stay reproducible and the
 # repository only carries text fixtures and manifests.
 pkgbase=luwe-sdk
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Locale and GTK 4 control libraries for LUWE applications"
 arch=('x86_64')
@@ -20,6 +20,12 @@ options=('!strip')
 # Rust minimum is mirrored in the crate metadata.
 _gtk4_min=4.8
 _rust_min=1.88
+
+# The facade crate follows the release major per C-38; the localization and
+# legacy controls crates keep their pinned API majors and versions.
+_locale_ver=0.1.0
+_controls_ver=0.1.0
+_sdk_ver=1.0.0
 
 # Pinned data generators, CLDR JSON and IANA tzdb sources.
 _icu4x_short=icu@2.3.0
@@ -60,6 +66,8 @@ pkgname=(
     luwe-sdk-locale-dev
     luwe-sdk-controls-runtime
     luwe-sdk-controls-dev
+    luwe-sdk-runtime
+    luwe-sdk-dev
 )
 
 _datagen() {
@@ -104,12 +112,13 @@ build() {
 
     cargo vendor --locked "$srcdir/vendor" >/dev/null 2>&1
 
-    # The two workspace crates are installed as directory-source entries with
+    # The workspace crates are installed as directory-source entries with
     # checksums so `cargo --offline` accepts them like any vendored crate.
-    for crate in luwe-sdk-locale luwe-sdk-controls; do
-        rm -rf "$srcdir/vendor/$crate-$pkgver"
-        cp -a "$_root/crates/$crate" "$srcdir/vendor/$crate-$pkgver"
-        python3 "$_root/packaging/vendor-checksums.py" "$srcdir/vendor/$crate-$pkgver"
+    for entry in "luwe-sdk-locale:$_locale_ver" "luwe-sdk-controls:$_controls_ver" "luwe-sdk:$_sdk_ver"; do
+        local crate=${entry%%:*} version=${entry##*:}
+        rm -rf "$srcdir/vendor/$crate-$version"
+        cp -a "$_root/crates/$crate" "$srcdir/vendor/$crate-$version"
+        python3 "$_root/packaging/vendor-checksums.py" "$srcdir/vendor/$crate-$version"
     done
 
     install -d "$srcdir/metadata"
@@ -139,8 +148,8 @@ build() {
 
     cat >"$srcdir/metadata/luwe-sdk-locale.toml" <<EOF
 crate = "luwe-sdk-locale"
-version = "$pkgver"
-api_version = "$pkgver"
+version = "$_locale_ver"
+api_version = "$_locale_ver"
 mf2_syntax_version = "MF2 2.0"
 cldr_versions = [$cldr_versions]
 tzdb_versions = [$tzdb_versions]
@@ -148,11 +157,51 @@ EOF
 
     cat >"$srcdir/metadata/luwe-sdk-controls.toml" <<EOF
 crate = "luwe-sdk-controls"
-version = "$pkgver"
-api_version = "$pkgver"
+version = "$_controls_ver"
+api_version = "$_controls_ver"
 mf2_syntax_version = "MF2 2.0"
 minimum_gtk_version = "$_gtk4_min"
 minimum_rust_version = "$_rust_min"
+EOF
+
+    cat >"$srcdir/metadata/luwe-sdk.toml" <<EOF
+crate = "luwe-sdk"
+version = "$_sdk_ver"
+api_version = "$_sdk_ver"
+mf2_syntax_version = "MF2 2.0"
+minimum_gtk_version = "$_gtk4_min"
+minimum_rust_version = "$_rust_min"
+ui_runtime_migration_major = "$_sdk_ver"
+
+[[ui_runtime_migration]]
+consumer = "sdk-foundation"
+old_api = "View::widget(), ExtendedView.widget(), PasswordBinding.widget() and GTK widget composition"
+new_api = "ApplicationContext, WindowHandle, ViewHandle, ControlHandle and neutral containers/layout; PasswordBinding.handle()"
+evidence = "public API/source/Cargo leak scan, headless lifecycle/event tests, GTK-private adapter conformance"
+
+[[ui_runtime_migration]]
+consumer = "settings"
+old_api = "GTK window, page and form composition"
+new_api = "neutral WindowSpec/ViewModel/PresentationScope with presentation(scope) query and presentation_events(scope) subscription"
+evidence = "Settings; window, focus, keyboard, locale and presentation query/subscription journey evidence"
+
+[[ui_runtime_migration]]
+consumer = "files"
+old_api = "GTK address bar, list/grid, menus, selection and job views"
+new_api = "neutral controls, ResolvedPresentation decoration values and capability fallback"
+evidence = "Files; list/grid parity, selection/action/error recovery, per-field decoration fixture and boundary scan"
+
+[[ui_runtime_migration]]
+consumer = "shell"
+old_api = "GTK panels, surfaces, workspaces, task switching and notifications"
+new_api = "neutral surfaces/events and scoped presentation without compositor or backend objects"
+evidence = "Shell; surface/window/focus/notification journey and boundary scan"
+
+[[ui_runtime_migration]]
+consumer = "terminal"
+old_api = "GTK canvas, IME, clipboard and selection handling"
+new_api = "CanvasModel, neutral IME/clipboard/drop events and SDK runtime"
+evidence = "Terminal; cell/caret/selection, preedit/commit/cancel, clipboard and canvas capability evidence"
 EOF
 }
 
@@ -161,8 +210,9 @@ package_luwe-sdk-cargo-source() {
     depends=()
 
     install -d "$pkgdir/usr/share/luwe-sdk/cargo/vendor"
-    cp -a "$srcdir/vendor/luwe-sdk-locale-$pkgver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
-    cp -a "$srcdir/vendor/luwe-sdk-controls-$pkgver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    cp -a "$srcdir/vendor/luwe-sdk-locale-$_locale_ver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    cp -a "$srcdir/vendor/luwe-sdk-controls-$_controls_ver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
+    cp -a "$srcdir/vendor/luwe-sdk-$_sdk_ver" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
     local crate
     while read -r crate; do
         cp -a "$srcdir/vendor/$crate" "$pkgdir/usr/share/luwe-sdk/cargo/vendor/"
@@ -219,4 +269,27 @@ package_luwe-sdk-controls-dev() {
         "$pkgdir/usr/share/doc/luwe-sdk-controls/developer-guide.md"
     install -Dm644 "$_root/docs/packaging.md" \
         "$pkgdir/usr/share/doc/luwe-sdk-controls/packaging.md"
+}
+
+package_luwe-sdk-runtime() {
+    pkgdesc="Runtime metadata for the LUWE neutral UI runtime facade"
+    depends=('glibc' "gtk4>=$_gtk4_min" "luwe-sdk-controls-runtime=$pkgver-$pkgrel")
+
+    install -Dm644 "$srcdir/metadata/luwe-sdk.toml" \
+        "$pkgdir/usr/share/luwe-sdk/metadata/luwe-sdk.toml"
+}
+
+package_luwe-sdk-dev() {
+    pkgdesc="Development package for the LUWE neutral UI runtime facade"
+    depends=(
+        "luwe-sdk-cargo-source=$pkgver-$pkgrel"
+        "luwe-sdk-runtime=$pkgver-$pkgrel"
+        "luwe-sdk-controls-dev=$pkgver-$pkgrel"
+        "gtk4>=$_gtk4_min"
+    )
+
+    install -Dm644 "$_root/docs/developer-guide.md" \
+        "$pkgdir/usr/share/doc/luwe-sdk/developer-guide.md"
+    install -Dm644 "$_root/docs/packaging.md" \
+        "$pkgdir/usr/share/doc/luwe-sdk/packaging.md"
 }

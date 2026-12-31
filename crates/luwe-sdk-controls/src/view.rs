@@ -1170,6 +1170,7 @@ fn build_switch(
     let button = GtkButton::new();
     button.set_widget_name(&focus_key("action", model.action_id.as_str()));
     button.add_css_class("luwe-switch");
+    button.set_accessible_role(gtk4::AccessibleRole::Switch);
     if model.checked {
         button.add_css_class("luwe-on");
     }

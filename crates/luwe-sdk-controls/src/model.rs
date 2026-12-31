@@ -308,7 +308,7 @@ impl ControlModel {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let control_id = self.control_id();
         if control_id.as_str().is_empty() {
             return Err(Error::new(
