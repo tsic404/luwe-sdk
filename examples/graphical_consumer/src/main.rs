@@ -1,154 +1,119 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
-use gtk4::prelude::*;
-use gtk4::{glib, Orientation};
-use luwe_sdk_controls::{
-    AccessibilityPreferences, ActionId, ActionSpec, Availability, BusinessStatus, Button,
-    ConfirmationDialog, Control, ControlId, ControlModel, Direction, DisplayTokens, Field,
-    MessageBar, MessageSeverity, NavigationGroup, NavigationItem, SelectionList, SelectionOption,
-    Switch, Theme, UserEvent, View,
+use luwe_sdk::{
+    ActionId, ActionSpec, Application, ApplicationConfig,
+    ApplicationContext, Availability, BusinessStatus, Button, ConfirmationDialog, ContainerModel,
+    ControlId, ControlModel, Direction, ExitStatus, Field, LayoutSpec, MessageBar,
+    MessageSeverity, NodeId, PresentationScope, ResourceDescriptor, ResourceId, SelectionList,
+    SelectionOption, Switch, UserEvent, UserEventKind, ViewHandle, ViewModel, ViewNode, WindowSpec,
 };
 
 struct Host {
-    revision: i64,
     button: Button,
     switch: Switch,
     selection: SelectionList,
     field: Field,
     message: MessageBar,
     dialog: ConfirmationDialog,
-    dialog_open: bool,
     dialog_trigger: Button,
-    button_view: View,
-    switch_view: View,
-    selection_view: View,
-    field_view: View,
-    message_view: View,
-    dialog_view: View,
+    dialog_open: bool,
+    revision: i64,
 }
 
 impl Host {
     fn new() -> Self {
-        let tokens = DisplayTokens {
-            theme: Theme::Light,
-        };
-        let accessibility = AccessibilityPreferences {
-            reduced_motion: false,
-        };
-        let button = Button {
-            control_id: ControlId::new("primary"),
-            action_id: ActionId::new("primary.apply"),
-            label: "Apply".into(),
-            availability: Availability::Enabled,
-            status: BusinessStatus::Idle,
-            helper_text: Some("Host owns the confirmed value.".into()),
-            direction: Direction::Ltr,
-        };
-        let switch = Switch {
-            control_id: ControlId::new("quiet"),
-            action_id: ActionId::new("quiet.toggle"),
-            label: "Quiet mode".into(),
-            checked: false,
-            availability: Availability::Enabled,
-            status: BusinessStatus::Idle,
-            helper_text: None,
-            direction: Direction::Ltr,
-        };
-        let selection = SelectionList {
-            control_id: ControlId::new("scale"),
-            name: "Candidate scale".into(),
-            action_id: ActionId::new("scale.select"),
-            options: vec![
-                SelectionOption {
-                    value: "100".into(),
-                    label: "100%".into(),
-                    disabled_reason: None,
-                },
-                SelectionOption {
-                    value: "125".into(),
-                    label: "125%".into(),
-                    disabled_reason: None,
-                },
-            ],
-            selected: Some("100".into()),
-            availability: Availability::Enabled,
-            helper_text: None,
-            direction: Direction::Ltr,
-        };
-        let field = Field {
-            control_id: ControlId::new("output"),
-            action_id: ActionId::new("output.edit"),
-            name: "Output".into(),
-            unit: None,
-            scope: Some("This seat".into()),
-            value: Some("DP-2".into()),
-            availability: Availability::ReadOnly {
-                reason: "Host has no write access for this seat".into(),
-            },
-            helper_text: None,
-            direction: Direction::Ltr,
-        };
-        let message = MessageBar {
-            control_id: ControlId::new("feedback"),
-            status_title: "Ready".into(),
-            body: "Host state is presented here.".into(),
-            severity: MessageSeverity::Info,
-            action: None,
-            direction: Direction::Ltr,
-        };
-        let dialog = ConfirmationDialog {
-            control_id: ControlId::new("confirm"),
-            title: "Keep the candidate?".into(),
-            body: "The host confirms the result after readback.".into(),
-            confirm_action: ActionSpec {
-                id: ActionId::new("confirm.keep"),
-                label: "Keep".into(),
-                primary: true,
-                availability: Availability::Enabled,
-            },
-            cancel_action: ActionSpec {
-                id: ActionId::new("confirm.restore"),
-                label: "Restore".into(),
-                primary: false,
-                availability: Availability::Enabled,
-            },
-            confirm_enabled: true,
-            direction: Direction::Ltr,
-        };
-        let dialog_trigger = Button {
-            control_id: ControlId::new("confirm-open"),
-            action_id: ActionId::new("confirm.open"),
-            label: "Review the candidate".into(),
-            availability: Availability::Enabled,
-            status: BusinessStatus::Idle,
-            helper_text: Some("Opens the confirmation dialog.".into()),
-            direction: Direction::Ltr,
-        };
-        let button_view = bind(&button, &tokens, &accessibility, 0);
-        let switch_view = bind(&switch, &tokens, &accessibility, 0);
-        let selection_view = bind(&selection, &tokens, &accessibility, 0);
-        let field_view = bind(&field, &tokens, &accessibility, 0);
-        let message_view = bind(&message, &tokens, &accessibility, 0);
-        let dialog_view = bind(&dialog_trigger, &tokens, &accessibility, 0);
         Self {
-            revision: 0,
-            button,
-            switch,
-            selection,
-            field,
-            message,
-            dialog,
+            button: Button {
+                control_id: ControlId::new("primary"),
+                action_id: ActionId::new("primary.apply"),
+                label: "Apply".into(),
+                availability: Availability::Enabled,
+                status: BusinessStatus::Idle,
+                helper_text: Some("Host owns the confirmed value.".into()),
+                direction: Direction::Ltr,
+            },
+            switch: Switch {
+                control_id: ControlId::new("quiet"),
+                action_id: ActionId::new("quiet.toggle"),
+                label: "Quiet mode".into(),
+                checked: false,
+                availability: Availability::Enabled,
+                status: BusinessStatus::Idle,
+                helper_text: None,
+                direction: Direction::Ltr,
+            },
+            selection: SelectionList {
+                control_id: ControlId::new("scale"),
+                name: "Candidate scale".into(),
+                action_id: ActionId::new("scale.select"),
+                options: vec![
+                    SelectionOption {
+                        value: "100".into(),
+                        label: "100%".into(),
+                        disabled_reason: None,
+                    },
+                    SelectionOption {
+                        value: "125".into(),
+                        label: "125%".into(),
+                        disabled_reason: None,
+                    },
+                ],
+                selected: Some("100".into()),
+                availability: Availability::Enabled,
+                helper_text: None,
+                direction: Direction::Ltr,
+            },
+            field: Field {
+                control_id: ControlId::new("output"),
+                action_id: ActionId::new("output.edit"),
+                name: "Output".into(),
+                unit: None,
+                scope: Some("This seat".into()),
+                value: Some("DP-2".into()),
+                availability: Availability::ReadOnly {
+                    reason: "Host has no write access for this seat".into(),
+                },
+                helper_text: None,
+                direction: Direction::Ltr,
+            },
+            message: MessageBar {
+                control_id: ControlId::new("feedback"),
+                status_title: "Ready".into(),
+                body: "Host state is presented here.".into(),
+                severity: MessageSeverity::Info,
+                action: None,
+                direction: Direction::Ltr,
+            },
+            dialog: ConfirmationDialog {
+                control_id: ControlId::new("confirm"),
+                title: "Keep the candidate?".into(),
+                body: "The host confirms the result after readback.".into(),
+                confirm_action: ActionSpec {
+                    id: ActionId::new("confirm.keep"),
+                    label: "Keep".into(),
+                    primary: true,
+                    availability: Availability::Enabled,
+                },
+                cancel_action: ActionSpec {
+                    id: ActionId::new("confirm.restore"),
+                    label: "Restore".into(),
+                    primary: false,
+                    availability: Availability::Enabled,
+                },
+                confirm_enabled: true,
+                direction: Direction::Ltr,
+            },
+            dialog_trigger: Button {
+                control_id: ControlId::new("confirm-open"),
+                action_id: ActionId::new("confirm.open"),
+                label: "Review the candidate".into(),
+                availability: Availability::Enabled,
+                status: BusinessStatus::Idle,
+                helper_text: Some("Opens the confirmation dialog.".into()),
+                direction: Direction::Ltr,
+            },
             dialog_open: false,
-            dialog_trigger,
-            button_view,
-            switch_view,
-            selection_view,
-            field_view,
-            message_view,
-            dialog_view,
+            revision: 0,
         }
     }
 
@@ -157,301 +122,208 @@ impl Host {
         self.revision
     }
 
-    fn apply(&mut self, update: impl FnOnce(&mut Self)) {
-        update(self);
-        self.sync();
-    }
-
-    fn sync(&mut self) {
-        let tokens = DisplayTokens {
-            theme: Theme::Light,
-        };
-        let accessibility = AccessibilityPreferences {
-            reduced_motion: false,
-        };
-        let revision = self.next_revision();
-        let _ = self.button_view.update(
-            ControlModel::Button(self.button.clone()),
-            tokens.clone(),
-            accessibility.clone(),
-            revision,
-        );
-        let _ = self.switch_view.update(
-            ControlModel::Switch(self.switch.clone()),
-            tokens.clone(),
-            accessibility.clone(),
-            revision,
-        );
-        let _ = self.selection_view.update(
-            ControlModel::SelectionList(self.selection.clone()),
-            tokens.clone(),
-            accessibility.clone(),
-            revision,
-        );
-        let _ = self.field_view.update(
-            ControlModel::Field(self.field.clone()),
-            tokens.clone(),
-            accessibility.clone(),
-            revision,
-        );
-        let _ = self.message_view.update(
-            ControlModel::MessageBar(self.message.clone()),
-            tokens.clone(),
-            accessibility.clone(),
-            revision,
-        );
-        let dialog_model = if self.dialog_open {
-            ControlModel::ConfirmationDialog(self.dialog.clone())
+    fn model(&self) -> ViewModel {
+        let root = NodeId::new("root");
+        let trigger_id = if self.dialog_open {
+            self.dialog.control_id.clone()
         } else {
-            ControlModel::Button(self.dialog_trigger.clone())
+            self.dialog_trigger.control_id.clone()
         };
-        let _ = self
-            .dialog_view
-            .update(dialog_model, tokens, accessibility, revision);
+        let children = vec![
+            NodeId::new(self.button.control_id.as_str()),
+            NodeId::new(self.switch.control_id.as_str()),
+            NodeId::new(self.selection.control_id.as_str()),
+            NodeId::new(self.field.control_id.as_str()),
+            NodeId::new(self.message.control_id.as_str()),
+            NodeId::new(trigger_id.as_str()),
+        ];
+        let mut nodes = vec![ViewNode::Container(ContainerModel {
+            id: root.clone(),
+            layout: LayoutSpec::default(),
+            children,
+        })];
+        nodes.push(ViewNode::Control(ControlModel::Button(self.button.clone())));
+        nodes.push(ViewNode::Control(ControlModel::Switch(self.switch.clone())));
+        nodes.push(ViewNode::Control(ControlModel::SelectionList(
+            self.selection.clone(),
+        )));
+        nodes.push(ViewNode::Control(ControlModel::Field(self.field.clone())));
+        nodes.push(ViewNode::Control(ControlModel::MessageBar(
+            self.message.clone(),
+        )));
+        if self.dialog_open {
+            nodes.push(ViewNode::Control(ControlModel::ConfirmationDialog(
+                self.dialog.clone(),
+            )));
+        } else {
+            nodes.push(ViewNode::Control(ControlModel::Button(
+                self.dialog_trigger.clone(),
+            )));
+        }
+        ViewModel { root, nodes }
     }
 
-    fn handle_button(&mut self, event: UserEvent) {
-        if event.action_id.as_str() != "primary.apply" {
-            return;
-        }
-        self.apply(|host| {
-            host.button.status = BusinessStatus::Confirmed;
-            host.message.status_title = "Submitted".into();
-            host.message.body = format!(
-                "Host accepted activation at revision {}.",
-                event.model_revision
-            );
-            host.message.severity = MessageSeverity::Success;
-        });
+    fn sync(&mut self, view: &ViewHandle) -> Result<(), luwe_sdk::UiError> {
+        let revision = self.next_revision();
+        view.update(self.model(), revision)
     }
 
-    fn handle_switch(&mut self, event: UserEvent) {
-        if event.action_id.as_str() != "quiet.toggle" {
-            return;
-        }
-        if let luwe_sdk_controls::UserEventKind::SwitchRequested { desired } = event.kind {
-            self.apply(|host| {
+    fn apply(
+        &mut self,
+        view: &ViewHandle,
+        update: impl FnOnce(&mut Self),
+    ) -> Result<(), luwe_sdk::UiError> {
+        update(self);
+        self.sync(view)
+    }
+}
+
+fn handle_event(
+    host: &mut Host,
+    view: &ViewHandle,
+    event: UserEvent,
+) -> Result<(), luwe_sdk::UiError> {
+    match event.kind {
+        UserEventKind::Activated if event.action_id.as_str() == "primary.apply" => host.apply(
+            view,
+            |host| {
+                host.button.status = BusinessStatus::Confirmed;
+                host.message.status_title = "Submitted".into();
+                host.message.body =
+                    format!("Host accepted activation at revision {}.", event.revision);
+                host.message.severity = MessageSeverity::Success;
+            },
+        ),
+        UserEventKind::SwitchRequested { desired } if event.action_id.as_str() == "quiet.toggle" => {
+            host.apply(view, |host| {
                 host.switch.checked = desired;
                 host.switch.status = BusinessStatus::Confirmed;
                 host.message.status_title = "Switch request".into();
-                host.message.body = format!("Host request at revision {}.", event.model_revision);
-            });
+                host.message.body = format!("Host request at revision {}.", event.revision);
+            })
         }
-    }
-
-    fn handle_selection(&mut self, event: UserEvent) {
-        if event.action_id.as_str() != "scale.select" {
-            return;
-        }
-        if let luwe_sdk_controls::UserEventKind::SelectionRequested { value } = event.kind {
-            self.apply(|host| {
+        UserEventKind::SelectionRequested { value }
+            if event.action_id.as_str() == "scale.select" =>
+        {
+            host.apply(view, |host| {
                 host.selection.selected = Some(value.clone());
                 host.message.status_title = "Candidate selected".into();
                 host.message.body = format!("Host candidate {value}; not confirmed.");
                 host.message.severity = MessageSeverity::Warning;
-            });
+            })
         }
-    }
-
-    fn handle_field(&mut self, event: UserEvent) {
-        if let luwe_sdk_controls::UserEventKind::FieldEditRequested { value } = event.kind {
-            self.apply(|host| {
-                host.field.value = Some(value);
-                host.message.status_title = "Field submitted".into();
-                host.message.body =
-                    format!("Host field edit at revision {}.", event.model_revision);
-            });
-        }
-    }
-
-    fn handle_dialog(&mut self, event: UserEvent) {
-        if event.action_id.as_str() == "confirm.open" {
-            self.apply(|host| {
+        UserEventKind::FieldEditRequested { value } => host.apply(view, |host| {
+            host.field.value = Some(value);
+            host.message.status_title = "Field submitted".into();
+            host.message.body = format!("Host field edit at revision {}.", event.revision);
+        }),
+        UserEventKind::Activated if event.action_id.as_str() == "confirm.open" => {
+            host.apply(view, |host| {
                 host.dialog_open = true;
                 host.dialog.confirm_enabled = true;
-            });
-            return;
+            })
         }
-        let confirmed = event.action_id.as_str() == "confirm.keep";
-        self.apply(|host| {
-            host.dialog_open = false;
-            host.message.status_title = if confirmed {
-                "Keep requested"
-            } else {
-                "Restore requested"
-            }
-            .into();
-            host.message.body = format!("Dialog action at revision {}.", event.model_revision);
-        });
+        UserEventKind::Activated if event.action_id.as_str() == "confirm.keep" => {
+            host.apply(view, |host| {
+                host.dialog_open = false;
+                host.message.status_title = "Keep requested".into();
+                host.message.body = format!("Dialog action at revision {}.", event.revision);
+                host.message.severity = MessageSeverity::Success;
+            })
+        }
+        UserEventKind::Activated if event.action_id.as_str() == "confirm.restore" => {
+            host.apply(view, |host| {
+                host.dialog_open = false;
+                host.message.status_title = "Restore requested".into();
+                host.message.body = format!("Dialog action at revision {}.", event.revision);
+            })
+        }
+        _ => Ok(()),
     }
 }
 
-fn bind(
-    model: &impl ToModel,
-    tokens: &DisplayTokens,
-    accessibility: &AccessibilityPreferences,
-    revision: i64,
-) -> View {
-    Control::bind(
-        model.to_model(),
-        tokens.clone(),
-        accessibility.clone(),
-        revision,
-    )
-    .expect("bind control")
-}
-
-trait ToModel {
-    fn to_model(&self) -> ControlModel;
-}
-
-impl ToModel for Button {
-    fn to_model(&self) -> ControlModel {
-        ControlModel::Button(self.clone())
-    }
-}
-impl ToModel for Switch {
-    fn to_model(&self) -> ControlModel {
-        ControlModel::Switch(self.clone())
-    }
-}
-impl ToModel for SelectionList {
-    fn to_model(&self) -> ControlModel {
-        ControlModel::SelectionList(self.clone())
-    }
-}
-impl ToModel for Field {
-    fn to_model(&self) -> ControlModel {
-        ControlModel::Field(self.clone())
-    }
-}
-impl ToModel for MessageBar {
-    fn to_model(&self) -> ControlModel {
-        ControlModel::MessageBar(self.clone())
-    }
-}
-impl ToModel for ConfirmationDialog {
-    fn to_model(&self) -> ControlModel {
-        ControlModel::ConfirmationDialog(self.clone())
-    }
-}
-
-fn self_check() {
-    let tokens = DisplayTokens::default();
-    let accessibility = AccessibilityPreferences::default();
-    let navigation = NavigationGroup {
-        control_id: ControlId::new("categories"),
-        name: "Categories".into(),
-        items: vec![NavigationItem {
-            target_id: ActionId::new("category.display"),
-            label: "Display".into(),
-            availability: Availability::Enabled,
-        }],
-        current: Some(ActionId::new("category.display")),
-        direction: Direction::Ltr,
-    };
-    let navigation_view = Control::bind(
-        ControlModel::NavigationGroup(navigation),
-        tokens.clone(),
-        accessibility.clone(),
-        0,
-    )
-    .expect("navigation binds");
+fn run_window(context: &ApplicationContext) -> Result<ExitStatus, luwe_sdk::UiError> {
+    let surface = context.create_surface(luwe_sdk::SurfaceSpec::new("main"))?;
+    let window = context.open_window(WindowSpec::new(
+        "LUWE SDK controls consumer",
+        surface.id(),
+    ))?;
     let mut host = Host::new();
-    let events = host.button_view.user_events();
-    host.apply(|host| {
-        host.button.status = BusinessStatus::Submitting;
-    });
+    let revision = host.next_revision();
+    let view = window.set_root(host.model(), revision)?;
     println!(
         "graphical-consumer: bound={} revision={}",
-        navigation_view.model_revision(),
-        host.button_view.model_revision()
+        host.model().nodes.len(),
+        revision
     );
-    let model = ControlModel::Button(host.button.clone());
-    let revision = host.revision;
-    let error = host
-        .button_view
-        .update(model, tokens, accessibility, revision)
-        .expect_err("equal revision must be rejected");
-    assert_eq!(error.code, luwe_sdk_controls::ErrorCode::InvalidArgument);
-    host.apply(|host| {
-        host.button.status = BusinessStatus::Confirmed;
-    });
-    let _ = events.try_recv();
-    println!("graphical-consumer self-check ok");
+    loop {
+        context.pump_events();
+        while let Ok(Some(event)) = view.events().try_next() {
+            handle_event(&mut host, &view, event)?;
+        }
+        if let Err(error) = context.snapshot(&window) {
+            if error.code() == "WindowClosed" {
+                break;
+            }
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    window.close()?;
+    surface.close()?;
+    Ok(ExitStatus::Success)
 }
 
-fn run_window() {
-    let window = gtk4::Window::new();
-    window.set_title(Some("LUWE SDK controls consumer"));
-    window.set_default_size(360, 640);
-    let container = gtk4::Box::new(Orientation::Vertical, 12);
-    window.set_child(Some(&container));
-
-    let host = Rc::new(RefCell::new(Host::new()));
-    {
-        let host = host.borrow();
-        container.append(host.button_view.widget());
-        container.append(host.switch_view.widget());
-        container.append(host.selection_view.widget());
-        container.append(host.field_view.widget());
-        container.append(host.message_view.widget());
-        container.append(host.dialog_view.widget());
-    }
-
-    let button_events = host.borrow().button_view.user_events();
-    let switch_events = host.borrow().switch_view.user_events();
-    let selection_events = host.borrow().selection_view.user_events();
-    let field_events = host.borrow().field_view.user_events();
-    let dialog_events = host.borrow().dialog_view.user_events();
-
-    let host_tick = Rc::clone(&host);
-    glib::timeout_add_local(Duration::from_millis(50), move || {
-        for (stream, handler) in [
-            (button_events.clone(), 0),
-            (switch_events.clone(), 1),
-            (selection_events.clone(), 2),
-            (field_events.clone(), 3),
-            (dialog_events.clone(), 4),
-        ] {
-            loop {
-                match stream.try_recv() {
-                    Ok(event) => {
-                        let mut host = host_tick.borrow_mut();
-                        match handler {
-                            0 => host.handle_button(event),
-                            1 => host.handle_switch(event),
-                            2 => host.handle_selection(event),
-                            3 => host.handle_field(event),
-                            _ => host.handle_dialog(event),
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => break,
-                }
-            }
-        }
-        glib::ControlFlow::Continue
-    });
-
-    let main_loop = glib::MainLoop::new(None, false);
-    let quit_loop = main_loop.clone();
-    window.connect_close_request(move |_| {
-        quit_loop.quit();
-        glib::Propagation::Proceed
-    });
-    window.present();
-    main_loop.run();
+fn self_check(context: &ApplicationContext) -> Result<ExitStatus, luwe_sdk::UiError> {
+    let surface = context.create_surface(luwe_sdk::SurfaceSpec::new("check"))?;
+    let window = context.open_window(WindowSpec::new("SDK checks", surface.id()))?;
+    let mut host = Host::new();
+    let revision = host.next_revision();
+    let view = window.set_root(host.model(), revision)?;
+    let model = host.model();
+    let error = view
+        .update(model, revision)
+        .expect_err("equal revision must be rejected");
+    assert_eq!(error.code(), "InvalidArgument");
+    let snapshot = context.presentation(PresentationScope::Surface(surface.id()))?;
+    assert_eq!(snapshot.revision, 0);
+    let resource = context.register_resource(ResourceDescriptor::new(
+        ResourceId::new("check.marker"),
+        "text/plain",
+        vec![1],
+    ))?;
+    let resolved = context.resolve_resource(&resource)?;
+    assert_eq!(resolved.data, vec![1]);
+    host.apply(&view, |host| {
+        host.button.status = BusinessStatus::Confirmed;
+    })?;
+    let snapshot = context.snapshot(&window)?;
+    assert_eq!(snapshot.view.as_ref().map(|view| view.revision), Some(2));
+    let state = context.accessible_state(&view);
+    assert!(!state.is_empty());
+    println!(
+        "graphical-consumer: bound={} revision={}",
+        host.model().nodes.len(),
+        revision
+    );
+    window.close()?;
+    surface.close()?;
+    println!("graphical-consumer self-check ok");
+    Ok(ExitStatus::Success)
 }
 
 fn main() {
-    if gtk4::init().is_err() {
-        eprintln!("GTK 4 display is required");
-        std::process::exit(2);
-    }
-    if std::env::args().any(|argument| argument == "--self-check") {
-        self_check();
-    } else {
-        run_window();
+    let config = ApplicationConfig::new("dev.luwe.sdk.consumer");
+    let check = std::env::args().any(|argument| argument == "--self-check");
+    let result = Application::run(config, |context| {
+        if check {
+            self_check(context)
+        } else {
+            run_window(context)
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("graphical-consumer: {error}");
+        std::process::exit(1);
     }
 }

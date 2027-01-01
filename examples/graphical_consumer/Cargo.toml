@@ -8,5 +8,4 @@ publish = false
 [workspace]
 
 [dependencies]
-luwe-sdk-controls = "0.1.0"
-gtk4 = "0.10"
+luwe-sdk = "1.0.0"

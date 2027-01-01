@@ -74,6 +74,12 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo check -p luwe-sdk-controls --features localization
+      - run: cargo check -p luwe-sdk --features localization
+      - name: Scan SDK public API and consumer boundaries
+        run: |
+          cargo doc --no-deps -p luwe-sdk
+          python3 packaging/check-boundaries.py sdk-api
+          python3 packaging/check-boundaries.py --self-test
       - name: Test workspace under a virtual display
         run: xvfb-run -a env LUWE_SDK_REQUIRE_DISPLAY=1 cargo test --workspace
 
@@ -200,7 +206,7 @@ jobs:
       - name: Install GTK and the controls packages
         run: |
           pacman -S --noconfirm --needed gtk4 xorg-server-xvfb xorg-xauth
-          pacman -S --noconfirm --needed luwe-sdk-controls-runtime luwe-sdk-controls-dev
+          pacman -S --noconfirm --needed luwe-sdk-runtime luwe-sdk-dev
       - name: Build and run the graphical consumer offline
         run: |
           runuser -u builder -- bash -s <<'EOS'

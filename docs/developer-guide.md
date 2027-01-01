@@ -17,6 +17,18 @@
 | `crates/luwe-sdk-controls/src/extended_model.rs` | Extended models and events: `FieldStatus`, `TextareaModel`, `CheckboxModel`, `SliderModel`, `CollectionViewModel`, `FieldStateModel`, `ExtendedControlModel` and `ExtendedUserEvent`; validation, selection and step rules (C-45–C-48). |
 | `crates/luwe-sdk-controls/src/extended_view.rs` | `Control::bind_extended`, `ExtendedView::update`, `ExtendedEventStream`, extended GTK 4 rendering, focus/keyboard handling and event capture (C-45–C-49). |
 | `crates/luwe-sdk-controls/src/password.rs` | Dedicated secret-input binding (`PasswordBinding`), `PasswordModel`, `PasswordState`, `PasswordSubmission`, `PasswordError`, and exclusive `SecretValue` (C-47). |
+| `crates/luwe-sdk/src/lib.rs` | Backend-neutral facade exports: neutral models, handles, errors, events, capabilities, presentation, runtime contexts and the public `HeadlessRuntime` (C-76, C-38). |
+| `crates/luwe-sdk/src/ids.rs` | Runtime, surface, window, view, resource and control identifiers plus opaque handles (C-76). |
+| `crates/luwe-sdk/src/model.rs` | `ViewModel`, `ContainerModel`, `LayoutSpec` and tree validation (C-76). |
+| `crates/luwe-sdk/src/error.rs` | Non-exhaustive `UiError` with a stable variant set and non-sensitive error context (C-76). |
+| `crates/luwe-sdk/src/capability.rs` | `BackendCapabilities`, required/optional capability negotiation and neutral fallbacks (C-76). |
+| `crates/luwe-sdk/src/presentation.rs` | Presentation intent, resolved values, scoped snapshots and presentation events (C-76, AC-132). |
+| `crates/luwe-sdk/src/events.rs` | Normalized `UserEvent` and single-view event streams with terminal errors (C-76). |
+| `crates/luwe-sdk/src/runtime.rs` | Application, application context, surface/window lifecycle, revisions, resource handles, protected input and runtime snapshots (C-76, C-38). |
+| `crates/luwe-sdk/src/controls.rs` | Facade `Control`, `View`, `ExtendedView` and `PasswordBinding` wrappers exposing only neutral handles (C-38). |
+| `crates/luwe-sdk/src/gtk_adapter.rs` | SDK-private GTK 4 adapter. Native windows, widgets and rendering stay behind the runtime boundary (C-76). |
+| `crates/luwe-sdk/src/headless.rs` | Deterministic display-free runtime and its adapter for tests and resource-backed consumers (C-76). |
+| `crates/luwe-sdk/tests/headless.rs` | Headless lifecycle, revision, event, resource, capability, presentation, protected-input and snapshot tests run without GTK initialization. |
 | `crates/luwe-sdk-controls/examples/controls_showcase.rs` | Runnable GTK 4 showcase and capture entry for the Controls, Shell, Settings, Files, 200% Drawer and conflict-dialog samples; renders the 35-image theme/RTL/scale/reduced-motion matrix. |
 | `crates/luwe-sdk-controls/examples/controls_showcase/fixtures/` | Host-owned composition fixtures. They own state, action targets, availability reasons, focus return and readback for the N1–N10, C1, I4 and L2 scenarios. |
 | `crates/luwe-sdk-controls/tests/showcase_display.rs` | Display-backed composition tests driving real X pointer and keyboard input for Shell, Settings and Files (N2–N10, L2, 200% narrow Drawer and dialog). |
@@ -36,6 +48,9 @@
   GTK UI thread. The core revision/event state is mutex-protected; an event
   captures the revision bound when the user acted, even if the host updates
   the view before consuming the event.
+- The facade keeps UI objects on one UI executor. Handles, streams and runtime
+  state never cross a thread boundary; use the appropriate event pump for the
+  runtime instead of sharing a handle.
 - Errors use stable categories: `InvalidArgument`, `InvalidLanguageTag`,
   `UnsupportedLanguage`, `InvalidRegion`, `InvalidContext`, `MissingMessage`,
   `CatalogInvalid`, `DuplicateMessageId`, `PluralBranchMissing`,
@@ -249,6 +264,25 @@ references `Int64`/`Decimal` as text, omits `*`, or has a mismatched schema.
 
 ### Public API surface
 
+- The `luwe-sdk` 1.0.0 facade is the application-facing runtime boundary. It
+  accepts neutral `ViewModel` trees and returns runtime-scoped handles and
+  events; it does not expose GTK, GDK, GLib, Cairo or Pango types and does not
+  provide an application-callable `widget()` entry point (C-38, C-76).
+- `Application::run(config, handler)` initializes the private GTK adapter,
+  negotiates capabilities, gives the handler an `ApplicationContext`, closes all
+  surfaces and windows on completion and returns a stable `ExitStatus` or
+  `UiError`.
+- `ApplicationContext::create_surface`, `get_surface`, `open_window`,
+  `presentation`, `presentation_events`, `register_resource`,
+  `resolve_resource`, `pump_events`, `accessible_state` and
+  `snapshot` operate on runtime-scoped handles. `SurfaceHandle::close`,
+  `WindowHandle::set_root`, `WindowHandle::close`, `ViewHandle::update`,
+  `ViewHandle::events` and `ViewHandle::id` follow the frozen lifecycle and
+  revision rules.
+- `HeadlessRuntime` is the display-free counterpart with the same surface,
+  window and revision semantics. Its `inject` and `inject_presentation` seams
+  keep tests deterministic without a platform presentation source, while
+  graphical-only operations return `UnsupportedCapability`.
 - `Control::bind_extended(model, tokens, accessibility, model_revision) ->
   Result<ExtendedView>` and `ExtendedView::update(model, tokens,
   accessibility, model_revision) -> Result<()>` are the extended entry points.
@@ -310,16 +344,20 @@ modal trapping, zero-event boundaries and the 360x640 200% Drawer.
 
 ### Dedicated secret-input binding (C-47)
 
-`PasswordBinding::bind(model, tokens, accessibility, model_revision,
-submit_handler)` and `PasswordBinding::update(...)` are separate from
-`ExtendedView`. `PasswordModel` contains only `field_id`, `submit_action_id`,
-`name`, optional `help` and `PasswordState::{Editable, Checking { text }, Error
-{ reason }, ReadOnly { reason }, Disabled { reason }}`. It has no event stream,
-no secret field and no readback API; the only output is the synchronous submit
-handler's `PasswordSubmission { view_id, field_id, submit_action_id,
-model_revision, secret }`. `SecretValue` is exclusive (not `Clone`/`Copy` or
-serializable), its `Debug` output is redacted, and its storage is wiped on
-drop and on clear/replace. Invalid models or revisions return
+The facade wrappers `Control::bind_extended`, `ExtendedView::update`,
+`ExtendedView::user_events` and `ExtendedView::handle` are the migrated
+application entry points (C-38). `PasswordBinding::bind(model, tokens,
+accessibility, model_revision, submit_handler)` and
+`PasswordBinding::update(...)` are separate from `ExtendedView`;
+`PasswordBinding::handle()` returns the facade `ControlHandle`. `PasswordModel`
+contains only `field_id`, `submit_action_id`, `name`, optional `help` and
+`PasswordState::{Editable, Checking { text }, Error { reason }, ReadOnly
+{ reason }, Disabled { reason }}`. It has no event stream, no secret field and
+no readback API; the only output is the synchronous submit handler's
+`PasswordSubmission { view_id, field_id, submit_action_id, model_revision,
+secret }`. `SecretValue` is exclusive (not `Clone`/`Copy` or serializable), its
+`Debug` output is redacted, and its storage is wiped on drop and on
+clear/replace. Invalid models or revisions return
 `PasswordErrorCode::InvalidArgument`; missing protected-input capability
 returns `PasswordErrorCode::SecureInputUnavailable`. Inputs over 4096 UTF-8
 bytes or containing NUL/line-break/control characters are rejected as whole
@@ -337,6 +375,9 @@ closes the submitted revision until a higher revision reopens it.
 | AC-56 / TC-tech-56 dev/runtime layout, offline Cargo source, independent consumers, Arch baseline, signature checks, failure paths | `packaging/PKGBUILD` + `packaging/build-arch.sh` (`makepkg`/`repo-add`), `packaging/verify-packages.sh` (including `--self-test`), `packaging/verify-failure-paths.sh`, `packaging/check-platform.sh`, `examples/headless_consumer`, `examples/graphical_consumer`, CI `package` job on the declared Arch Linux `x86_64` baseline |
 | AC-58 / TC-tech-58 revision monotonicity, events, disabled actions, GTK presentation, C-29 disabled reasons, C-31 dialog focus trap/restore | controls `src/tests.rs` (revision/event core), `tests/display.rs` (real GTK widgets under Xvfb with `LUWE_SDK_REQUIRE_DISPLAY=1`; a real transient modal `GtkWindow` for the confirmation, real X pointer/keyboard events via `xdotool` proving background taps and clicks are blocked, update focus retention, disabled option reason) |
 | AC-59 / TC-tech-59 MF2 syntax/version and data compatibility | `catalogs::rejects_malformed_catalogs_at_load`, `data_versions::reports_library_and_installed_data_versions`, `data_versions::keeps_published_data_versions_immutable` |
+| C-38 / AC-59 / TC-tech-59 UI runtime migration major, widget containment and queryable migration metadata | `crates/luwe-sdk/src/controls.rs` (facade wrappers expose only handles), `packaging/check-boundaries.py sdk-api` (public API has no `widget()` or backend names), `packaging/PKGBUILD` + `packaging/verify-packages.sh` (`ui_runtime_migration_major` and `[[ui_runtime_migration]]` rows are emitted and verified), `examples/graphical_consumer` (the installed consumer builds against `luwe-sdk` 1.0.0) |
+| C-76 / AC-76 / TC-tech-76 backend-neutral public API, runtime boundaries and adapter conformance | `packaging/check-boundaries.py sdk-api` + `--self-test`, `crates/luwe-sdk/tests/headless.rs` (headless lifecycle, revision, event, resource, capability and protected-input semantics without GTK initialization), `crates/luwe-sdk/src/conformance.rs` (GTK and alternative adapters share one fixture and produce identical neutral events, accessible state, presentation, resource and locale evidence under `LUWE_SDK_REQUIRE_DISPLAY=1`), `examples/graphical_consumer --self-check` |
+| AC-132 / TC-tech-132 scoped presentation propagation and Files decoration inputs | `crates/luwe-sdk/tests/headless.rs` (`presentation_fields_map_one_by_one_with_decorations`, `presentation_propagates_changes_without_crossing_overrides`, `presentation_stream_terminates_when_scope_closes`) |
 | AC-55 / TC-tech-55 exact decimal plural operands | `context_format::selects_plural_categories_from_exact_decimal_operands` |
 | AC-60 / TC-tech-60 immutable data versions, tamper detection, fixed root, rules differ | `data_versions::rejects_tampered_manifest_content_and_digest`, `data_versions::keeps_published_data_versions_immutable`, `data_versions::keeps_tzdb_versions_distinct_while_both_installed`, `data_versions::ignores_host_time_zone_and_current_directory` |
 | AC-65 / TC-tech-65 extended validation, atomic revisions, source compatibility | controls `src/tests.rs` (`extended_bind_rejects_negative_revision_and_incomplete_models`, `extended_updates_reject_non_increasing_revisions_and_invalid_models_atomically`, `rejects_equal_or_decreasing_revision_and_keeps_state`, `rejects_negative_initial_revision_without_a_view`, `existing_models_wrap_old_events_and_keep_legacy_enums_exhaustive`), `tests/extended_display.rs` (`legacy_and_existing_scenario`) |

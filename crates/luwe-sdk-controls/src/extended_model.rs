@@ -421,7 +421,7 @@ impl ExtendedControlModel {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         match self {
             ExtendedControlModel::Existing(model) => model.validate(),
             ExtendedControlModel::Textarea(model) => model.validate(),

@@ -1,11 +1,19 @@
 # luwe-sdk
 
-`luwe-sdk` is the application development kit for LUWE: shared visual language
-and controls, plus localization and regional formatting for numbers, dates, and
-times. The controls and the formatting library can be used separately.
+`luwe-sdk` is the application development kit for LUWE: a backend-neutral UI
+runtime and controls facade, plus headless localization and regional formatting
+for numbers, dates and times.
 
 ## Crates
 
+- `luwe-sdk` — backend-neutral application facade (1.0.0). It owns the UI
+  runtime boundary: surfaces, windows, views, runtime-scoped handles, revisions,
+  neutral events, capabilities, presentation values, protected input and the
+  display-free `HeadlessRuntime`. The public API accepts neutral `ViewModel`
+  trees and never exposes GTK, GDK, GLib, Cairo or Pango types, nor an
+  application-callable `widget()` entry point (C-38, C-76). Its private GTK 4
+  adapter renders the controls, so applications depend on `luwe-sdk` instead
+  of touching the graphical stack.
 - `luwe-sdk-locale` — headless localization crate. Provides explicit
   `LocaleContext` values, exact decimal handling, ICU MessageFormat 2.0
   (`MF2 2.0`) catalogs, typed arguments, per-message language fallback,
@@ -26,8 +34,9 @@ times. The controls and the formatting library can be used separately.
   the bound `model_revision`. The `localization` Cargo feature optionally adds
   `luwe-sdk-locale`; it is off by default.
 
-Both crates expose Rust APIs only. There is no C ABI or stable shared-library
-ABI.
+All crates expose Rust APIs only. There is no C ABI or stable shared-library
+ABI. `luwe-sdk-controls` remains the pinned 0.1.0 widget-level crate for
+unmigrated consumers; new applications use the 1.0.0 `luwe-sdk` facade.
 
 ## Data root
 
@@ -67,8 +76,8 @@ version, and the CLDR/tzdb versions that are installed and pass verification.
 ## Build and test
 
 Requirements: Rust 1.88 or newer, Cargo, `pkg-config`, GTK 4 development
-headers (4.8 or newer) for the controls crate, and `curl`/`bsdtar` to fetch and
-unpack the pinned CLDR sources when generating data.
+headers (4.8 or newer) for the graphical facade, and `curl`/`bsdtar` to fetch
+and unpack the pinned CLDR sources when generating data.
 
 Generate the pinned ICU4X blobs once, then build and test:
 
@@ -93,6 +102,13 @@ skips unless `LUWE_SDK_REQUIRE_DISPLAY=1` is set:
 xvfb-run -a env LUWE_SDK_REQUIRE_DISPLAY=1 cargo test --workspace
 ```
 
+The facade crate adds display-free and display-backed tests:
+
+```bash
+cargo test -p luwe-sdk --test headless
+xvfb-run -a env LUWE_SDK_REQUIRE_DISPLAY=1 cargo test -p luwe-sdk
+```
+
 The controls crate ships a runnable showcase and reproducible capture matrix
 for the Controls, Shell, Settings and Files composition samples:
 
@@ -113,12 +129,18 @@ also need `xdotool` to drive real X pointer and keyboard input.
 ## Consumers and packaging
 
 - `examples/headless_consumer` uses only `luwe-sdk-locale`.
-- `examples/graphical_consumer` uses `luwe-sdk-controls`; run it normally for an
-  interactive window or with `--self-check` for a display-backed smoke check.
+- `examples/graphical_consumer` uses only the backend-neutral `luwe-sdk`
+  facade; run it normally for an interactive window or with `--self-check` for
+  a display-backed smoke check.
 - `crates/luwe-sdk-controls/examples/controls_showcase.rs` renders the
   shared-control and host-composition samples (Controls, Shell, Settings,
   Files, the 200% Drawer and the conflict dialog) interactively or as a PNG
   capture matrix.
+- `packaging/check-boundaries.py sdk-api` scans the facade public API and
+  generated documentation for backend names and exposed `widget()` entries.
+  The same script scans a consumer path (`check-boundaries.py consumer
+  <path>`) or all four LUWE consumers (`check-boundaries.py all`);
+  `--self-test` proves both modes reject a backend violation.
 - `packaging/build-arch.sh` builds the Arch packages (`PKGBUILD` + `makepkg`)
   for the shared Cargo directory source, the localization library and the
   GTK 4 controls library; it writes `SHA256SUMS`, signs packages and the
@@ -139,7 +161,7 @@ See `docs/developer-guide.md`, `docs/catalog-format.md` and
 
 Authoritative behavior lives in the project design repository
 (`tsic/lume-design`, path `luwe-sdk/`), frozen for this implementation at
-`ad0406bf0789212e6952095a7f1b6a2ef3af84c2`:
+`3710c5ac0774091af73d75d1166e6f4eb1367d30`:
 
 - `01-scope.md` — position, goals, scope, forbidden behavior.
 - `adr/ADR-002.md` — Rust / GTK 4 / ICU4X, MF2 2.0 catalogs, Arch
@@ -147,13 +169,18 @@ Authoritative behavior lives in the project design repository
 - `design/contracts.md` C-32–C-39 and C-45–C-49, `design/modules.md` M-7–M-10,
   `design/fluent-2.md` C-27–C-31, `design/controls-1.1.md` (v1.1,
   `7969cef`), `design/secure-text.md`.
+- `design/ui-runtime.md` and `design/contracts.md` C-76 / C-38: the
+  `luwe-sdk` 1.0.0 facade, surface/window lifecycle, revisions, capabilities,
+  presentation values, headless runtime, GTK adapter boundary and the
+  queryable UI-runtime migration table.
 - `usage/scenarios.md` SCN-12/13, `verification/criteria.md` AC-54–AC-71 /
-  TC-tech-54–TC-tech-71, `verification/uat.md`.
+  TC-tech-54–TC-tech-71, AC-76 / TC-tech-76, AC-59 / TC-tech-59,
+  `verification/uat.md`.
 
 ## Status
 
-Implemented on branch `multica/TSI-5394`, extending the localization and
-control baseline from `multica/TSI-5238`; see the PR and
+Implemented on branch `multica/TSI-5665`, extending the localization and
+control baseline from `multica/TSI-5394` and `multica/TSI-5238`; see the PR and
 `docs/developer-guide.md` for clause-to-test mapping and remaining release
 prerequisites. ADR-002 selects ICU4X as the localization engine and the
 migration is implemented: CLDR blobs are generated at build/package time from

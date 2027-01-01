@@ -49,6 +49,8 @@ packages = {
     "luwe-sdk-locale-dev",
     "luwe-sdk-controls-runtime",
     "luwe-sdk-controls-dev",
+    "luwe-sdk-runtime",
+    "luwe-sdk-dev",
 }
 problems = []
 
@@ -130,8 +132,8 @@ for name in packages:
 
 cargo_source = package_path("luwe-sdk-cargo-source")
 source_files = package_files(cargo_source)
-for crate in ("luwe-sdk-locale", "luwe-sdk-controls"):
-    crate_dir = f"usr/share/luwe-sdk/cargo/vendor/{crate}-{pkgver}"
+for crate in ("luwe-sdk-locale", "luwe-sdk-controls", "luwe-sdk"):
+    crate_dir = f"usr/share/luwe-sdk/cargo/vendor/{crate}-{crate_version(crate)}"
     if crate_dir not in source_files:
         fail(f"cargo source misses {crate_dir}")
     elif f"{crate_dir}/.cargo-checksum.json" not in source_files:
@@ -212,6 +214,32 @@ if declared(controls_runtime, "gtk4") != f">={gtk_min}":
 if declared(package_path("luwe-sdk-controls-dev"), "gtk4") != f">={gtk_min}":
     fail(f"controls dev package does not declare gtk4>={gtk_min}")
 
+sdk_runtime = package_path("luwe-sdk-runtime")
+sdk_meta = metadata(sdk_runtime, "luwe-sdk")
+for key, value in (
+    ("crate", "luwe-sdk"),
+    ("version", crate_version("luwe-sdk")),
+    ("api_version", crate_version("luwe-sdk")),
+    ("mf2_syntax_version", "MF2 2.0"),
+    ("minimum_gtk_version", gtk_min),
+    ("minimum_rust_version", rust_min),
+    ("ui_runtime_migration_major", crate_version("luwe-sdk")),
+):
+    if sdk_meta.get(key) != value:
+        fail(f"sdk metadata {key} is {sdk_meta.get(key)!r}, expected {value!r}")
+migrations = sdk_meta.get("ui_runtime_migration") or []
+expected_consumers = {"sdk-foundation", "settings", "files", "shell", "terminal"}
+actual_consumers = {entry.get("consumer") for entry in migrations}
+if actual_consumers != expected_consumers:
+    fail(f"sdk migration table consumers are {sorted(actual_consumers)}, expected {sorted(expected_consumers)}")
+for entry in migrations:
+    if not entry.get("old_api") or not entry.get("new_api") or not entry.get("evidence"):
+        fail(f"sdk migration row for {entry.get('consumer')} is incomplete")
+if declared(sdk_runtime, "gtk4") != f">={gtk_min}":
+    fail(f"sdk runtime does not declare gtk4>={gtk_min}")
+if declared(package_path("luwe-sdk-dev"), "gtk4") != f">={gtk_min}":
+    fail(f"sdk dev package does not declare gtk4>={gtk_min}")
+
 controls_dev = package_path("luwe-sdk-controls-dev")
 controls_files = package_files(controls_dev)
 vendor_prefix = "usr/share/luwe-sdk/cargo/vendor/"
@@ -279,22 +307,36 @@ if (( SELF_TEST )); then
     trap 'rm -rf "$tmp" "$GPG_HOME" "${work:-}"' EXIT
     cp -a "$DIR"/. "$tmp/"
     rm -f "$tmp"/*.sig
-    work=$(mktemp -d)
-    package="$tmp/luwe-sdk-locale-runtime-${PKGVER}-${PKGREL}-${ARCH}.pkg.tar.zst"
-    bsdtar -xf "$package" -C "$work"
-    sed -i 's/^version = .*/version = "9.9.9"/' \
-        "$work/usr/share/luwe-sdk/metadata/luwe-sdk-locale.toml"
-    rm -f "$package" "$package.sig"
-    (cd "$work" && bsdtar -cf - .PKGINFO .MTREE usr | zstd -q -c > "$package")
-    (cd "$tmp" && sha256sum luwe-sdk-*.pkg.tar.zst > SHA256SUMS)
-    if (LUWE_SDK_REQUIRE_SIGNATURES=0 verify "$tmp" >"$tmp/out.log" 2>&1); then
-        echo "self-test failed: a mismatched metadata version was accepted" >&2
-        exit 1
-    fi
-    if ! grep -q "locale metadata version" "$tmp/out.log"; then
-        echo "self-test failed for an unexpected reason:" >&2
-        cat "$tmp/out.log" >&2
-        exit 1
-    fi
+    tamper_metadata() {
+        local prefix=$1 member=$2 expression=$3 expected=$4
+        work=$(mktemp -d)
+        local package="$tmp/$(basename "$prefix")-${PKGVER}-${PKGREL}-${ARCH}.pkg.tar.zst"
+        rm -f "$package.sig"
+        bsdtar -xf "$package" -C "$work"
+        sed -i "$expression" "$work/usr/share/luwe-sdk/metadata/$member"
+        rm -f "$package"
+        (cd "$work" && bsdtar -cf - .PKGINFO .MTREE usr | zstd -q -c > "$package")
+        (cd "$tmp" && sha256sum luwe-sdk-*.pkg.tar.zst > SHA256SUMS)
+        if (LUWE_SDK_REQUIRE_SIGNATURES=0 verify "$tmp" >"$tmp/out.log" 2>&1); then
+            echo "self-test failed: a mismatched metadata version was accepted" >&2
+            exit 1
+        fi
+        if ! grep -q "$expected" "$tmp/out.log"; then
+            echo "self-test failed for an unexpected reason:" >&2
+            cat "$tmp/out.log" >&2
+            exit 1
+        fi
+        rm -rf "$work"
+        # Restore the untouched artifacts before the next tamper.
+        cp -a "$DIR"/. "$tmp/"
+        rm -f "$tmp"/*.sig
+        work=""
+    }
+    tamper_metadata luwe-sdk-locale-runtime luwe-sdk-locale.toml \
+        's/^version = .*/version = "9.9.9"/' \
+        "locale metadata version"
+    tamper_metadata luwe-sdk-runtime luwe-sdk.toml \
+        's/^ui_runtime_migration_major = .*/ui_runtime_migration_major = "0.1.0"/' \
+        "sdk metadata ui_runtime_migration_major"
     echo "package check self-test ok: mismatched metadata is rejected"
 fi

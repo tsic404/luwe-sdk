@@ -838,6 +838,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "luwe-sdk"
+version = "1.0.0"
+dependencies = [
+ "gtk4",
+ "luwe-sdk-controls",
+ "luwe-sdk-locale",
+]
+
+[[package]]
 name = "luwe-sdk-controls"
 version = "0.1.0"
 dependencies = [

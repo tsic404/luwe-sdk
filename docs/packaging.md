@@ -15,13 +15,15 @@ supported and must not be advertised as such.
 
 | Package | Contents |
 | --- | --- |
-| `luwe-sdk-cargo-source` | Shared Cargo directory source `/usr/share/luwe-sdk/cargo/vendor/` with `luwe-sdk-locale-0.1.0/` and `luwe-sdk-controls-0.1.0/` (each with `.cargo-checksum.json`) and the source-replacement template `/usr/share/luwe-sdk/cargo/config.toml`. |
+| `luwe-sdk-cargo-source` | Shared Cargo directory source `/usr/share/luwe-sdk/cargo/vendor/` with `luwe-sdk-locale-0.1.0/`, `luwe-sdk-controls-0.1.0/` and `luwe-sdk-1.0.0/` (each with `.cargo-checksum.json`) and the source-replacement template `/usr/share/luwe-sdk/cargo/config.toml`. |
 | `luwe-sdk-locale-runtime` | `/usr/share/luwe-sdk/data/cldr/<version>/` (with the generated ICU4X `blob`, `locales.txt` and manifests), `/usr/share/luwe-sdk/data/tzdb/<version>/` and `/usr/share/luwe-sdk/metadata/luwe-sdk-locale.toml`. Depends on `glibc` only. |
 | `luwe-sdk-locale-dev` | Depends on the shared Cargo source and the localization runtime; installs the offline developer documentation. |
 | `luwe-sdk-controls-runtime` | `/usr/share/luwe-sdk/metadata/luwe-sdk-controls.toml`; declares `gtk4>=4.8` (the minimum comes from `_gtk4_min` in the PKGBUILD). |
 | `luwe-sdk-controls-dev` | Vendored crates.io dependencies needed to build `luwe-sdk-controls` (GTK 4 Rust crates and their transitive closure), the offline developer documentation, and dependencies on the shared source, controls runtime and `gtk4>=4.8`. |
+| `luwe-sdk-runtime` | `/usr/share/luwe-sdk/metadata/luwe-sdk.toml`, including `ui_runtime_migration_major` and the C-38 `[[ui_runtime_migration]]` table; depends on the controls runtime and `gtk4>=4.8`. |
+| `luwe-sdk-dev` | Depends on the shared source, the facade runtime and the controls dev package; installs the offline facade documentation. |
 
-The shared source package exists because both dev packages resolve the single
+The shared source package exists because all dev packages resolve the single
 fixed directory source; pacman only conflicts on duplicated files, so a shared
 owner keeps the headless installation free of GTK crates.
 
@@ -110,11 +112,14 @@ data root.
 - `packaging/verify-packages.sh` checks package identity, architecture,
   version, metadata consistency with the crate manifests and data
   directories, the headless/GTK dependency split, the Cargo directory source
-  contents, `SHA256SUMS`, package signatures and the repository database
-  signature. Signature checks take `LUWE_SDK_VERIFY_KEY`, an armored public
-  key imported into an isolated temporary `GNUPGHOME`, because gpg 2.4 with
-  keyboxd ignores `--keyring` during verification. `--self-test` proves a
-  mismatched metadata version is rejected.
+  contents (including the per-crate versioned vendor directories), the
+  facade metadata (`version`, `api_version`, minimum GTK/Rust versions,
+  `ui_runtime_migration_major` and the five C-38 migration table rows),
+  `SHA256SUMS`, package signatures and the repository database signature.
+  Signature checks take `LUWE_SDK_VERIFY_KEY`, an armored public key imported
+  into an isolated temporary `GNUPGHOME`, because gpg 2.4 with keyboxd ignores
+  `--keyring` during verification. `--self-test` proves mismatched locale
+  metadata and migration-major versions are rejected.
 - `packaging/verify-failure-paths.sh` proves that an unsupported
   platform/architecture/repository set, an out-of-range Rust or GTK baseline,
   missing or invalid package signatures, an invalid repository database
