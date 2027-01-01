@@ -16,7 +16,13 @@ use crate::ids::{
     NodeId, PresentationRevision, ResourceHandle, ResourceId, Revision, RuntimeId, SurfaceHandle,
     SurfaceId, ViewId, WindowHandle, WindowId,
 };
+use crate::layout::{clamped_scroll_offsets, layout_page, min_content_width, reveal_target};
+use crate::metrics::{TextMetrics, WindowMetrics, WindowMetricsChanged, WindowMetricsEventStream};
 use crate::model::{ViewModel, ViewNode};
+use crate::page::{
+    FocusHandle, FocusIntent, FocusTarget, LiveFieldInput, PageEvent, PageEventStream, PageModel,
+    PageSnapshot,
+};
 use crate::presentation::{
     resolve_window, ContrastMode, PresentationChanged, PresentationEventStream, PresentationIntent,
     PresentationScope, PresentationSnapshot, PresentationValue, ResolvedPresentation, ThemeVariant,
@@ -299,6 +305,33 @@ impl ApplicationContext {
         self.shared.snapshot(window)
     }
 
+    pub fn update_window_presentation(
+        &self,
+        window: WindowId,
+        intent: PresentationIntent,
+    ) -> Result<PresentationSnapshot, UiError> {
+        self.shared.update_window_presentation(window, intent)
+    }
+
+    pub fn request_focus(&self, handle: &FocusHandle) -> Result<(), UiError> {
+        self.shared.focus_handle_request(handle)
+    }
+
+    pub fn measure_page(&self, window: &WindowHandle, page: &PageModel) -> Result<u32, UiError> {
+        self.shared.measure_page(window.id, window.generation, page)
+    }
+
+    pub fn window_metrics(&self, window: WindowId) -> Result<Option<WindowMetrics>, UiError> {
+        self.shared.window_metrics(window)
+    }
+
+    pub fn observe_metrics(
+        &self,
+        window: WindowId,
+    ) -> Result<(Option<WindowMetrics>, WindowMetricsEventStream), UiError> {
+        self.shared.observe_metrics(window)
+    }
+
     pub fn accessible_state(&self, view: &ViewHandle) -> Vec<crate::adapter::AccessibleNode> {
         match view.id() {
             Some(id) => self.shared.accessible_state(id),
@@ -419,6 +452,90 @@ impl fmt::Debug for ViewHandle {
     }
 }
 
+/// Handle to a committed page view. Unlike the legacy control view it also
+/// carries focus identity, page events and layout-affecting scroll state.
+#[derive(Clone)]
+pub struct PageViewHandle {
+    shared: Arc<RuntimeShared>,
+    window: WindowId,
+    id: ViewId,
+    generation: u64,
+}
+
+impl PageViewHandle {
+    pub fn id(&self) -> ViewId {
+        self.id
+    }
+
+    pub fn window_id(&self) -> WindowId {
+        self.window
+    }
+
+    pub fn update(
+        &self,
+        page: PageModel,
+        revision: Revision,
+        focus: FocusIntent,
+    ) -> Result<(), UiError> {
+        self.shared
+            .update_page(self.id, self.generation, page, revision, focus)
+    }
+
+    pub fn events(&self) -> PageEventStream {
+        self.shared.page_view_events(self.id, self.generation)
+    }
+
+    pub fn snapshot(&self) -> Result<PageSnapshot, UiError> {
+        self.shared.page_snapshot(self.id, self.generation)
+    }
+
+    pub fn focus_target(&self) -> Result<Option<FocusTarget>, UiError> {
+        self.shared.page_focus(self.id, self.generation)
+    }
+
+    pub fn focus_handle(&self, target: &FocusTarget) -> Result<FocusHandle, UiError> {
+        self.shared
+            .page_focus_handle(self.id, self.generation, target)
+    }
+
+    pub fn request_focus(&self, target: &FocusTarget) -> Result<(), UiError> {
+        self.shared
+            .request_page_focus(self.id, self.generation, target)
+    }
+
+    pub fn request_focus_handle(&self, handle: &FocusHandle) -> Result<(), UiError> {
+        self.shared
+            .focus_handle_request_on_view(self.id, self.generation, handle)
+    }
+
+    pub fn focus_next(&self) -> Result<(), UiError> {
+        self.shared.page_focus_step(self.id, self.generation, true)
+    }
+
+    pub fn focus_previous(&self) -> Result<(), UiError> {
+        self.shared.page_focus_step(self.id, self.generation, false)
+    }
+
+    pub fn input_live_field(&self, node_id: NodeId, input: LiveFieldInput) -> Result<(), UiError> {
+        self.shared
+            .input_live_field(self.id, self.generation, node_id, input)
+    }
+
+    pub fn accessible_state(&self) -> Vec<crate::adapter::AccessibleNode> {
+        self.shared.page_accessible_state(self.id, self.generation)
+    }
+}
+
+impl fmt::Debug for PageViewHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PageViewHandle")
+            .field("view_id", &self.id)
+            .field("window_id", &self.window)
+            .finish()
+    }
+}
+
 impl WindowHandle {
     pub fn id(&self) -> WindowId {
         self.id
@@ -427,6 +544,20 @@ impl WindowHandle {
     pub fn set_root(&self, model: ViewModel, revision: Revision) -> Result<ViewHandle, UiError> {
         self.shared
             .set_root(self.id, self.generation, model, revision)
+    }
+
+    pub fn set_page_root(
+        &self,
+        page: PageModel,
+        revision: Revision,
+        focus: FocusIntent,
+    ) -> Result<PageViewHandle, UiError> {
+        self.shared
+            .set_page_root(self.id, self.generation, page, revision, focus)
+    }
+
+    pub fn measure_page(&self, page: &PageModel) -> Result<u32, UiError> {
+        self.shared.measure_page(self.id, self.generation, page)
     }
 
     pub fn close(&self) -> Result<(), UiError> {
@@ -496,6 +627,10 @@ struct WindowEntry {
     tokens: DisplayTokens,
     accessibility: AccessibilityPreferences,
     focus: Option<NodeId>,
+    text_metrics: TextMetrics,
+    metrics: Option<WindowMetrics>,
+    metrics_revision: u64,
+    metrics_subscribers: Vec<Arc<EventQueue<WindowMetricsChanged>>>,
 }
 
 struct ViewEntry {
@@ -504,7 +639,70 @@ struct ViewEntry {
     model: ViewModel,
     revision: Revision,
     lifecycle: ViewLifecycle,
-    events: Arc<EventQueue<UserEvent>>,
+    events: ViewEvents,
+    page: Option<PageState>,
+}
+
+enum ViewEvents {
+    Legacy(Arc<EventQueue<UserEvent>>),
+    Page(Arc<EventQueue<PageEvent>>),
+}
+
+impl ViewEvents {
+    fn push_user(&self, event: UserEvent) {
+        match self {
+            ViewEvents::Legacy(queue) => queue.push(event),
+            ViewEvents::Page(queue) => queue.push(PageEvent::User(event)),
+        }
+    }
+
+    fn push_page(&self, event: PageEvent) {
+        if let ViewEvents::Page(queue) = self {
+            queue.push(event);
+        }
+    }
+
+    fn pending_user(&self) -> Vec<UserEvent> {
+        match self {
+            ViewEvents::Legacy(queue) => queue.pending(),
+            ViewEvents::Page(queue) => queue
+                .pending()
+                .into_iter()
+                .filter_map(|event| match event {
+                    PageEvent::User(event) => Some(event),
+                    PageEvent::FieldEdited { .. } => None,
+                })
+                .collect(),
+        }
+    }
+
+    fn pending_page(&self) -> Vec<PageEvent> {
+        match self {
+            ViewEvents::Legacy(_) => Vec::new(),
+            ViewEvents::Page(queue) => queue.pending(),
+        }
+    }
+
+    fn terminate_cancelling(&self, error: UiError) {
+        match self {
+            ViewEvents::Legacy(queue) => queue.terminate_cancelling(error),
+            ViewEvents::Page(queue) => queue.terminate_cancelling(error),
+        }
+    }
+}
+
+struct PageState {
+    page: PageModel,
+    focus: Option<FocusTarget>,
+    identities: HashMap<FocusTarget, (u64, String)>,
+    next_identity_generation: u64,
+    live_bindings: HashMap<(NodeId, ActionId), LiveBinding>,
+    scroll_offsets: BTreeMap<NodeId, u32>,
+}
+
+struct LiveBinding {
+    reset_revision: u64,
+    candidate: String,
 }
 
 struct RuntimePassword {
@@ -559,6 +757,28 @@ impl RuntimeShared {
 
     pub(crate) fn runtime_id(&self) -> RuntimeId {
         self.runtime_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rendered_label_width(&self, view_id: ViewId, node: &NodeId) -> Option<u32> {
+        self.lock().adapter.rendered_label_width(view_id, node)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focused_widget_name(&self, view_id: ViewId) -> Option<String> {
+        self.lock().adapter.focused_widget_name(view_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_field_text(&self, view_id: ViewId, node: &NodeId) -> Option<String> {
+        self.lock().adapter.live_field_text(view_id, node)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focused_widget_matches_node(&self, view_id: ViewId, node: &NodeId) -> bool {
+        self.lock()
+            .adapter
+            .focused_widget_matches_node(view_id, node)
     }
 
     pub(crate) fn capabilities(&self) -> &CapabilityProfile {
@@ -709,6 +929,10 @@ impl RuntimeShared {
                 tokens,
                 accessibility,
                 focus: None,
+                text_metrics: TextMetrics::default(),
+                metrics: None,
+                metrics_revision: 0,
+                metrics_subscribers: Vec::new(),
             },
         );
         Ok(WindowHandle {
@@ -753,6 +977,13 @@ impl RuntimeShared {
             for subscriber in window.subscribers.drain(..) {
                 subscriber.terminate(error_for(
                     "presentation_events",
+                    &window_subject(id),
+                    UiErrorKind::WindowClosed,
+                ));
+            }
+            for subscriber in window.metrics_subscribers.drain(..) {
+                subscriber.terminate(error_for(
+                    "metrics_events",
                     &window_subject(id),
                     UiErrorKind::WindowClosed,
                 ));
@@ -826,7 +1057,8 @@ impl RuntimeShared {
                 model,
                 revision,
                 lifecycle: ViewLifecycle::Bound,
-                events,
+                events: ViewEvents::Legacy(events),
+                page: None,
             },
         );
         if let Some(window) = inner.state.windows.get_mut(&window_id.value) {
@@ -919,6 +1151,782 @@ impl RuntimeShared {
         Ok(())
     }
 
+    pub(crate) fn set_page_root(
+        self: &Arc<Self>,
+        window_id: WindowId,
+        generation: u64,
+        page: PageModel,
+        revision: Revision,
+        focus: FocusIntent,
+    ) -> Result<PageViewHandle, UiError> {
+        page.validate()?;
+        check_revision("set_root", revision)?;
+        let mut inner = self.lock();
+        check_generation(
+            self.runtime_id,
+            window_id.runtime_id,
+            generation,
+            self.generation,
+            "set_root",
+        )?;
+        check_window(&inner.state, self.runtime_id, window_id, "set_root")?;
+        if inner.state.shutdown {
+            return Err(error("set_root", UiErrorKind::Cancelled));
+        }
+        let (tokens, accessibility, previous_view, text_metrics, window_height) = {
+            let window = inner
+                .state
+                .windows
+                .get(&window_id.value)
+                .expect("window checked above");
+            (
+                window.tokens.clone(),
+                window.accessibility.clone(),
+                window.view,
+                window.text_metrics.clone(),
+                window.metrics.as_ref().map(|metrics| metrics.height),
+            )
+        };
+        let state = {
+            let measure =
+                |text: &str, metrics: &TextMetrics| inner.adapter.text_width(text, metrics);
+            resolve_page_state(&page, &focus, None, window_height, &text_metrics, &measure)?
+        };
+        let value = inner.state.next_view;
+        let view_id = ViewId {
+            runtime_id: self.runtime_id,
+            value,
+        };
+        let live = live_candidates(&state);
+        inner.adapter.set_page_root(
+            window_id,
+            view_id,
+            &page,
+            revision,
+            &tokens,
+            &accessibility,
+            &live,
+            &state.scroll_offsets,
+        )?;
+        if let Some(previous) = previous_view {
+            close_view_entry(&mut inner, window_id, previous);
+        }
+        inner.state.next_view += 1;
+        let root = page.root.clone();
+        let model = page.legacy_view_model();
+        let page_focus = state.focus.clone();
+        let scroll = state.scroll_offsets.clone();
+        inner.state.views.insert(
+            value,
+            ViewEntry {
+                window: window_id,
+                model,
+                revision,
+                lifecycle: ViewLifecycle::Bound,
+                events: ViewEvents::Page(EventQueue::new()),
+                page: Some(state),
+            },
+        );
+        if let Some(window) = inner.state.windows.get_mut(&window_id.value) {
+            window.view = Some(value);
+            window.focus = Some(root);
+        }
+        inner
+            .adapter
+            .focus_page_target(view_id, page_focus.as_ref(), &scroll);
+        Ok(PageViewHandle {
+            shared: Arc::clone(self),
+            window: window_id,
+            id: view_id,
+            generation: self.generation,
+        })
+    }
+
+    pub(crate) fn update_page(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        page: PageModel,
+        revision: Revision,
+        focus: FocusIntent,
+    ) -> Result<(), UiError> {
+        page.validate()?;
+        check_revision("update_view", revision)?;
+        let mut inner = self.lock();
+        check_generation(
+            self.runtime_id,
+            view_id.runtime_id,
+            generation,
+            self.generation,
+            "update_view",
+        )?;
+        let (window_id, previous_revision) = {
+            let entry = inner.state.views.get(&view_id.value);
+            match entry {
+                Some(entry) if entry.lifecycle != ViewLifecycle::Closed => {
+                    (entry.window, entry.revision)
+                }
+                _ => {
+                    return Err(error_for(
+                        "update_view",
+                        &view_subject(view_id),
+                        UiErrorKind::StaleHandle,
+                    ))
+                }
+            }
+        };
+        if revision <= previous_revision {
+            return Err(error_for(
+                "update_view",
+                &view_subject(view_id),
+                UiErrorKind::InvalidArgument,
+            ));
+        }
+        if inner.state.shutdown {
+            return Err(error("update_view", UiErrorKind::Cancelled));
+        }
+        let (tokens, accessibility, text_metrics, window_height) =
+            match inner.state.windows.get(&window_id.value) {
+                Some(window) if window.open => (
+                    window.tokens.clone(),
+                    window.accessibility.clone(),
+                    window.text_metrics.clone(),
+                    window.metrics.as_ref().map(|metrics| metrics.height),
+                ),
+                Some(_) => {
+                    return Err(error_for(
+                        "update_view",
+                        &window_subject(window_id),
+                        UiErrorKind::WindowClosed,
+                    ))
+                }
+                None => {
+                    return Err(error_for(
+                        "update_view",
+                        &window_subject(window_id),
+                        UiErrorKind::WindowNotFound,
+                    ))
+                }
+            };
+        let state = {
+            let entry = inner
+                .state
+                .views
+                .get(&view_id.value)
+                .expect("view checked above");
+            let previous = entry.page.as_ref();
+            let measure =
+                |text: &str, metrics: &TextMetrics| inner.adapter.text_width(text, metrics);
+            resolve_page_state(
+                &page,
+                &focus,
+                previous,
+                window_height,
+                &text_metrics,
+                &measure,
+            )?
+        };
+        let live = live_candidates(&state);
+        inner.adapter.update_page_view(
+            view_id,
+            &page,
+            revision,
+            &tokens,
+            &accessibility,
+            &live,
+            &state.scroll_offsets,
+        )?;
+        let root = page.root.clone();
+        let model = page.legacy_view_model();
+        let page_focus = state.focus.clone();
+        let scroll = state.scroll_offsets.clone();
+        if let Some(entry) = inner.state.views.get_mut(&view_id.value) {
+            entry.model = model;
+            entry.revision = revision;
+            entry.lifecycle = ViewLifecycle::Updated;
+            entry.page = Some(state);
+        }
+        if let Some(window) = inner.state.windows.get_mut(&window_id.value) {
+            window.focus = Some(root);
+        }
+        inner
+            .adapter
+            .focus_page_target(view_id, page_focus.as_ref(), &scroll);
+        Ok(())
+    }
+
+    fn check_page_view(
+        &self,
+        inner: &RuntimeState,
+        view_id: ViewId,
+        generation: u64,
+        operation: &'static str,
+    ) -> Result<(), UiError> {
+        check_generation(
+            self.runtime_id,
+            view_id.runtime_id,
+            generation,
+            self.generation,
+            operation,
+        )?;
+        if inner.shutdown {
+            return Err(error(operation, UiErrorKind::Cancelled));
+        }
+        match inner.views.get(&view_id.value) {
+            Some(entry) if entry.lifecycle != ViewLifecycle::Closed && entry.page.is_some() => {
+                Ok(())
+            }
+            Some(entry) if entry.lifecycle != ViewLifecycle::Closed => Err(error_for(
+                operation,
+                &view_subject(view_id),
+                UiErrorKind::InvalidArgument,
+            )),
+            _ => Err(error_for(
+                operation,
+                &view_subject(view_id),
+                UiErrorKind::StaleHandle,
+            )),
+        }
+    }
+
+    pub(crate) fn page_view_events(
+        self: &Arc<Self>,
+        view_id: ViewId,
+        generation: u64,
+    ) -> PageEventStream {
+        let mut inner = self.lock();
+        if let Err(error) = self.check_page_view(&inner.state, view_id, generation, "view_events") {
+            return PageEventStream::new(EventStream::terminal(error));
+        }
+        drain_adapter(&self.runtime_id, &mut inner);
+        let queue = match &inner
+            .state
+            .views
+            .get(&view_id.value)
+            .expect("view checked above")
+            .events
+        {
+            ViewEvents::Page(queue) => Arc::clone(queue),
+            ViewEvents::Legacy(_) => {
+                return PageEventStream::new(EventStream::terminal(error_for(
+                    "view_events",
+                    &view_subject(view_id),
+                    UiErrorKind::InvalidArgument,
+                )))
+            }
+        };
+        PageEventStream::new(queue_stream(queue, Some(shared_pump(Arc::downgrade(self)))))
+    }
+
+    pub(crate) fn page_snapshot(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+    ) -> Result<PageSnapshot, UiError> {
+        let mut inner = self.lock();
+        self.check_page_view(&inner.state, view_id, generation, "snapshot")?;
+        drain_adapter(&self.runtime_id, &mut inner);
+        let entry = inner
+            .state
+            .views
+            .get(&view_id.value)
+            .expect("view checked above");
+        let page = entry.page.as_ref().expect("page view checked above");
+        Ok(PageSnapshot {
+            view_id,
+            revision: entry.revision,
+            lifecycle: entry.lifecycle,
+            model: page.page.clone(),
+            focus: page.focus.clone(),
+            pending_events: entry.events.pending_page(),
+            scroll_offsets: page.scroll_offsets.clone(),
+        })
+    }
+
+    pub(crate) fn page_focus(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+    ) -> Result<Option<FocusTarget>, UiError> {
+        let inner = self.lock();
+        self.check_page_view(&inner.state, view_id, generation, "focus")?;
+        Ok(inner
+            .state
+            .views
+            .get(&view_id.value)
+            .and_then(|entry| entry.page.as_ref())
+            .and_then(|page| page.focus.clone()))
+    }
+
+    pub(crate) fn page_focus_handle(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        target: &FocusTarget,
+    ) -> Result<FocusHandle, UiError> {
+        let inner = self.lock();
+        self.check_page_view(&inner.state, view_id, generation, "focus_handle")?;
+        let page = inner
+            .state
+            .views
+            .get(&view_id.value)
+            .and_then(|entry| entry.page.as_ref())
+            .expect("page view checked above");
+        let Some((generation, _)) = page.identities.get(target) else {
+            return Err(error_for(
+                "focus_handle",
+                target.node_id.as_str(),
+                UiErrorKind::InvalidArgument,
+            ));
+        };
+        Ok(FocusHandle {
+            runtime_id: self.runtime_id,
+            view_id,
+            target: target.clone(),
+            generation: *generation,
+            handle_generation: self.generation,
+        })
+    }
+
+    pub(crate) fn focus_handle_request(&self, handle: &FocusHandle) -> Result<(), UiError> {
+        let mut inner = self.lock();
+        check_generation(
+            self.runtime_id,
+            handle.runtime_id,
+            handle.handle_generation,
+            self.generation,
+            "request_focus",
+        )?;
+        self.focus_handle_request_locked(&mut inner, handle)
+    }
+
+    pub(crate) fn focus_handle_request_on_view(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        handle: &FocusHandle,
+    ) -> Result<(), UiError> {
+        let mut inner = self.lock();
+        check_generation(
+            self.runtime_id,
+            handle.runtime_id,
+            handle.handle_generation,
+            self.generation,
+            "request_focus",
+        )?;
+        self.check_page_view(&inner.state, view_id, generation, "request_focus")?;
+        if handle.view_id != view_id {
+            return Err(error_for(
+                "request_focus",
+                handle.target.node_id.as_str(),
+                UiErrorKind::StaleHandle,
+            ));
+        }
+        self.focus_handle_request_locked(&mut inner, handle)
+    }
+
+    fn focus_handle_request_locked(
+        &self,
+        inner: &mut RuntimeInner,
+        handle: &FocusHandle,
+    ) -> Result<(), UiError> {
+        self.check_page_view(
+            &inner.state,
+            handle.view_id,
+            handle.handle_generation,
+            "request_focus",
+        )?;
+        let valid = inner
+            .state
+            .views
+            .get(&handle.view_id.value)
+            .and_then(|entry| entry.page.as_ref())
+            .and_then(|page| page.identities.get(&handle.target))
+            .map(|(generation, _)| *generation == handle.generation)
+            .unwrap_or(false);
+        if !valid {
+            return Err(error_for(
+                "request_focus",
+                handle.target.node_id.as_str(),
+                UiErrorKind::StaleHandle,
+            ));
+        }
+        self.request_page_focus_locked(
+            inner,
+            handle.view_id,
+            handle.handle_generation,
+            &handle.target,
+        )
+    }
+
+    pub(crate) fn request_page_focus(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        target: &FocusTarget,
+    ) -> Result<(), UiError> {
+        let mut inner = self.lock();
+        self.check_page_view(&inner.state, view_id, generation, "request_focus")?;
+        self.request_page_focus_locked(&mut inner, view_id, generation, target)
+    }
+
+    fn request_page_focus_locked(
+        &self,
+        inner: &mut RuntimeInner,
+        view_id: ViewId,
+        generation: u64,
+        target: &FocusTarget,
+    ) -> Result<(), UiError> {
+        let _ = generation;
+        let (window_id, text_metrics, window_height) = {
+            let window_id = inner
+                .state
+                .views
+                .get(&view_id.value)
+                .expect("view checked above")
+                .window;
+            let window = inner.state.windows.get(&window_id.value).ok_or_else(|| {
+                error_for(
+                    "request_focus",
+                    &window_subject(window_id),
+                    UiErrorKind::WindowNotFound,
+                )
+            })?;
+            if !window.open {
+                return Err(error_for(
+                    "request_focus",
+                    &window_subject(window_id),
+                    UiErrorKind::WindowClosed,
+                ));
+            }
+            (
+                window_id,
+                window.text_metrics.clone(),
+                window.metrics.as_ref().map(|metrics| metrics.height),
+            )
+        };
+        let _ = window_id;
+        let (new_focus, new_scroll) = {
+            let page = inner
+                .state
+                .views
+                .get(&view_id.value)
+                .and_then(|entry| entry.page.as_ref())
+                .expect("page view checked above");
+            let map = page.page.focus_map()?;
+            if !map.is_focusable(target) {
+                return Err(error_for(
+                    "request_focus",
+                    target.node_id.as_str(),
+                    UiErrorKind::InvalidArgument,
+                ));
+            }
+            let measure =
+                |text: &str, metrics: &TextMetrics| inner.adapter.text_width(text, metrics);
+            let geometry = layout_page(&page.page, &text_metrics, window_height, &measure);
+            let mut scroll = page.scroll_offsets.clone();
+            reveal_target(&geometry, &mut scroll, &target.node_id);
+            (Some(target.clone()), scroll)
+        };
+        if let Some(entry) = inner.state.views.get_mut(&view_id.value) {
+            if let Some(page) = entry.page.as_mut() {
+                page.focus = new_focus.clone();
+                page.scroll_offsets = new_scroll.clone();
+            }
+        }
+        inner
+            .adapter
+            .focus_page_target(view_id, new_focus.as_ref(), &new_scroll);
+        Ok(())
+    }
+
+    pub(crate) fn page_focus_step(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        forward: bool,
+    ) -> Result<(), UiError> {
+        let mut inner = self.lock();
+        self.check_page_view(&inner.state, view_id, generation, "focus")?;
+        let next = {
+            let page = inner
+                .state
+                .views
+                .get(&view_id.value)
+                .and_then(|entry| entry.page.as_ref())
+                .expect("page view checked above");
+            let map = page.page.focus_map()?;
+            if forward {
+                map.next_tab_stop(page.focus.as_ref())
+            } else {
+                map.previous_tab_stop(page.focus.as_ref())
+            }
+        };
+        let Some(target) = next else {
+            return Ok(());
+        };
+        self.request_page_focus_locked(&mut inner, view_id, generation, &target)
+    }
+
+    pub(crate) fn input_live_field(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        node_id: NodeId,
+        input: LiveFieldInput,
+    ) -> Result<(), UiError> {
+        let mut inner = self.lock();
+        self.check_page_view(&inner.state, view_id, generation, "input_live_field")?;
+        let entry = inner
+            .state
+            .views
+            .get_mut(&view_id.value)
+            .expect("view checked above");
+        let page = entry.page.as_mut().expect("page view checked above");
+        let Some((_, live)) = page
+            .page
+            .live_fields()
+            .into_iter()
+            .find(|(id, _)| id == &node_id)
+        else {
+            return Err(error_for(
+                "input_live_field",
+                node_id.as_str(),
+                UiErrorKind::InvalidArgument,
+            ));
+        };
+        if !live.editable() {
+            return Err(error_for(
+                "input_live_field",
+                node_id.as_str(),
+                UiErrorKind::InvalidArgument,
+            ));
+        }
+        let key = (node_id.clone(), live.field.action_id.clone());
+        if !page.live_bindings.contains_key(&key) {
+            return Err(error_for(
+                "input_live_field",
+                node_id.as_str(),
+                UiErrorKind::InvalidArgument,
+            ));
+        }
+        apply_live_input(page, entry.revision, &node_id, input, &entry.events);
+        Ok(())
+    }
+
+    pub(crate) fn measure_page(
+        &self,
+        window_id: WindowId,
+        generation: u64,
+        page: &PageModel,
+    ) -> Result<u32, UiError> {
+        page.validate()?;
+        let mut inner = self.lock();
+        drain_adapter(&self.runtime_id, &mut inner);
+        check_generation(
+            self.runtime_id,
+            window_id.runtime_id,
+            generation,
+            self.generation,
+            "measure_page",
+        )?;
+        check_window(&inner.state, self.runtime_id, window_id, "measure_page")?;
+        if inner.state.shutdown {
+            return Err(error("measure_page", UiErrorKind::Cancelled));
+        }
+        if !self
+            .capabilities
+            .is_available(Capability::WindowContainersLayout)
+        {
+            return Err(error("measure_page", UiErrorKind::UnsupportedCapability));
+        }
+        let window = inner
+            .state
+            .windows
+            .get(&window_id.value)
+            .expect("window checked above");
+        let measure = |text: &str, metrics: &TextMetrics| inner.adapter.text_width(text, metrics);
+        Ok(min_content_width(page, &window.text_metrics, &measure))
+    }
+
+    pub(crate) fn update_window_presentation(
+        &self,
+        window_id: WindowId,
+        intent: PresentationIntent,
+    ) -> Result<PresentationSnapshot, UiError> {
+        let mut inner = self.lock();
+        check_window(
+            &inner.state,
+            self.runtime_id,
+            window_id,
+            "update_window_presentation",
+        )?;
+        if inner.state.shutdown {
+            return Err(error("update_window_presentation", UiErrorKind::Cancelled));
+        }
+        let (base, previous_effective, view_key) = {
+            let window = inner
+                .state
+                .windows
+                .get(&window_id.value)
+                .expect("window checked above");
+            let base = inner
+                .state
+                .surfaces
+                .get(&window.surface.value)
+                .map(|surface| surface.base.clone())
+                .unwrap_or_else(|| window.effective.clone());
+            (base, window.effective.clone(), window.view)
+        };
+        let next = resolve_window(&intent, &base);
+        let changed = next != previous_effective;
+        let (tokens, accessibility) = tokens_for(&next);
+        if changed {
+            if let Some(view_key) = view_key {
+                render_view_with_presentation(
+                    &mut inner,
+                    &self.runtime_id,
+                    view_key,
+                    &tokens,
+                    &accessibility,
+                )?;
+            }
+        }
+        let window = inner
+            .state
+            .windows
+            .get_mut(&window_id.value)
+            .expect("window checked above");
+        window.intent = intent.clone();
+        if changed {
+            window.effective = next.clone();
+            window.revision += 1;
+            window.tokens = tokens;
+            window.accessibility = accessibility;
+            let event = PresentationChanged {
+                scope: PresentationScope::Window(window_id),
+                presentation_revision: window.revision,
+                value: next,
+            };
+            for subscriber in &window.subscribers {
+                subscriber.push(event.clone());
+            }
+        }
+        Ok(PresentationSnapshot {
+            scope: PresentationScope::Window(window_id),
+            revision: window.revision,
+            value: window.effective.clone(),
+        })
+    }
+
+    pub(crate) fn window_metrics(
+        &self,
+        window_id: WindowId,
+    ) -> Result<Option<WindowMetrics>, UiError> {
+        let mut inner = self.lock();
+        drain_adapter(&self.runtime_id, &mut inner);
+        check_window(&inner.state, self.runtime_id, window_id, "window_metrics")?;
+        if inner.state.shutdown {
+            return Err(error("window_metrics", UiErrorKind::Cancelled));
+        }
+        Ok(inner
+            .state
+            .windows
+            .get(&window_id.value)
+            .and_then(|window| window.metrics.clone()))
+    }
+
+    pub(crate) fn observe_metrics(
+        self: &Arc<Self>,
+        window_id: WindowId,
+    ) -> Result<(Option<WindowMetrics>, WindowMetricsEventStream), UiError> {
+        let mut inner = self.lock();
+        drain_adapter(&self.runtime_id, &mut inner);
+        check_window(&inner.state, self.runtime_id, window_id, "observe_metrics")?;
+        if inner.state.shutdown {
+            return Err(error("observe_metrics", UiErrorKind::Cancelled));
+        }
+        let current = inner
+            .state
+            .windows
+            .get(&window_id.value)
+            .and_then(|window| window.metrics.clone());
+        let queue = EventQueue::new();
+        if let Some(window) = inner.state.windows.get_mut(&window_id.value) {
+            window.metrics_subscribers.push(Arc::clone(&queue));
+        }
+        Ok((
+            current,
+            WindowMetricsEventStream::new(queue_stream(
+                queue,
+                Some(shared_pump(Arc::downgrade(self))),
+            )),
+        ))
+    }
+
+    pub(crate) fn inject_window_size(
+        &self,
+        handle: &WindowHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), UiError> {
+        let mut inner = self.lock();
+        check_generation(
+            self.runtime_id,
+            handle.id.runtime_id,
+            handle.generation,
+            self.generation,
+            "window_metrics",
+        )?;
+        check_window(&inner.state, self.runtime_id, handle.id, "window_metrics")?;
+        if inner.state.shutdown {
+            return Err(error("window_metrics", UiErrorKind::Cancelled));
+        }
+        if width == 0 || height == 0 {
+            return Err(error("window_metrics", UiErrorKind::InvalidArgument));
+        }
+        if apply_window_metrics_locked(
+            &self.runtime_id,
+            &mut inner,
+            handle.id,
+            Some((width, height)),
+            None,
+        ) {
+            refresh_page_view_layout(&self.runtime_id, &mut inner, handle.id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inject_text_metrics(
+        &self,
+        handle: &WindowHandle,
+        text_metrics: TextMetrics,
+    ) -> Result<(), UiError> {
+        text_metrics.validate()?;
+        let mut inner = self.lock();
+        check_generation(
+            self.runtime_id,
+            handle.id.runtime_id,
+            handle.generation,
+            self.generation,
+            "text_metrics",
+        )?;
+        check_window(&inner.state, self.runtime_id, handle.id, "text_metrics")?;
+        if inner.state.shutdown {
+            return Err(error("text_metrics", UiErrorKind::Cancelled));
+        }
+        if apply_window_metrics_locked(
+            &self.runtime_id,
+            &mut inner,
+            handle.id,
+            None,
+            Some(text_metrics),
+        ) {
+            refresh_page_view_layout(&self.runtime_id, &mut inner, handle.id);
+        }
+        Ok(())
+    }
+
     pub(crate) fn view_events(
         self: &Arc<Self>,
         view_id: ViewId,
@@ -950,14 +1958,22 @@ impl RuntimeShared {
             return EventStream::terminal(view_closed_event_error(view_id));
         }
         drain_adapter(&self.runtime_id, &mut inner);
-        let queue = Arc::clone(
-            &inner
-                .state
-                .views
-                .get(&view_id.value)
-                .expect("view checked above")
-                .events,
-        );
+        let queue = match &inner
+            .state
+            .views
+            .get(&view_id.value)
+            .expect("view checked above")
+            .events
+        {
+            ViewEvents::Legacy(queue) => Arc::clone(queue),
+            ViewEvents::Page(_) => {
+                return EventStream::terminal(error_for(
+                    "view_events",
+                    &view_subject(view_id),
+                    UiErrorKind::InvalidArgument,
+                ))
+            }
+        };
         queue_stream(queue, Some(shared_pump(Arc::downgrade(self))))
     }
 
@@ -1181,7 +2197,7 @@ impl RuntimeShared {
                 UiErrorKind::InvalidArgument,
             ));
         }
-        entry.events.push(event);
+        entry.events.push_user(event);
         Ok(())
     }
 
@@ -1220,7 +2236,7 @@ impl RuntimeShared {
                             revision: entry.revision,
                             lifecycle: entry.lifecycle,
                         },
-                        entry.events.pending(),
+                        entry.events.pending_user(),
                     )
                 })
             });
@@ -1266,6 +2282,39 @@ impl RuntimeShared {
         let mut inner = self.lock();
         drain_adapter(&self.runtime_id, &mut inner);
         inner.adapter.accessible_state(view_id)
+    }
+
+    pub(crate) fn page_accessible_state(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+    ) -> Vec<crate::adapter::AccessibleNode> {
+        let mut inner = self.lock();
+        if check_generation(
+            self.runtime_id,
+            view_id.runtime_id,
+            generation,
+            self.generation,
+            "accessible_state",
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+        if self
+            .check_page_view(&inner.state, view_id, generation, "accessible_state")
+            .is_err()
+        {
+            return Vec::new();
+        }
+        drain_adapter(&self.runtime_id, &mut inner);
+        inner
+            .state
+            .views
+            .get(&view_id.value)
+            .and_then(|view| view.page.as_ref())
+            .map(|page| crate::accessibility::page_accessible(&page.page))
+            .unwrap_or_default()
     }
 
     pub(crate) fn bind_password(
@@ -1529,6 +2578,9 @@ impl RuntimeShared {
             for subscriber in window.subscribers.drain(..) {
                 subscriber.terminate(cancelled.clone());
             }
+            for subscriber in window.metrics_subscribers.drain(..) {
+                subscriber.terminate(cancelled.clone());
+            }
             window.view = None;
         }
         for view in inner.state.views.values_mut() {
@@ -1553,7 +2605,7 @@ fn shared_pump(weak: Weak<RuntimeShared>) -> Arc<dyn Fn()> {
 }
 
 fn drain_adapter(runtime_id: &RuntimeId, inner: &mut RuntimeInner) {
-    let updates = {
+    let (updates, size_inputs, text_inputs, focus_inputs) = {
         let RuntimeInner { adapter, state } = &mut *inner;
         let keys: Vec<u64> = state
             .views
@@ -1567,17 +2619,31 @@ fn drain_adapter(runtime_id: &RuntimeId, inner: &mut RuntimeInner) {
                 value: key,
             };
             let events = adapter.take_events(view_id);
-            if events.is_empty() {
-                continue;
-            }
-            if let Some(view) = state.views.get(&key) {
+            let live_inputs = adapter.take_live_inputs(view_id);
+            if let Some(view) = state.views.get_mut(&key) {
+                let ViewEntry {
+                    revision,
+                    events: queue,
+                    page,
+                    ..
+                } = view;
                 for mut event in events {
                     event.view_id = view_id;
-                    view.events.push(event);
+                    queue.push_user(event);
+                }
+                if let Some(page) = page.as_mut() {
+                    for (node_id, input) in live_inputs {
+                        apply_live_input(page, *revision, &node_id, input, queue);
+                    }
                 }
             }
         }
-        adapter.take_presentation_updates()
+        (
+            adapter.take_presentation_updates(),
+            adapter.take_window_size_inputs(),
+            adapter.take_text_metric_inputs(),
+            adapter.take_page_focus_inputs(),
+        )
     };
     for (scope, value) in updates {
         match scope {
@@ -1601,6 +2667,53 @@ fn drain_adapter(runtime_id: &RuntimeId, inner: &mut RuntimeInner) {
                         apply_window_update(runtime_id, inner, id, value, "adapter_presentation");
                 }
             }
+        }
+    }
+    for (view_id, target) in focus_inputs {
+        if view_id.runtime_id != *runtime_id {
+            continue;
+        }
+        let Some(view) = inner.state.views.get_mut(&view_id.value) else {
+            continue;
+        };
+        if view.lifecycle == ViewLifecycle::Closed {
+            continue;
+        }
+        let Some(page) = view.page.as_mut() else {
+            continue;
+        };
+        let Ok(map) = page.page.focus_map() else {
+            continue;
+        };
+        let Some(entry) = map.entries.iter().find(|entry| entry.target == target) else {
+            continue;
+        };
+        if !entry.focusable || !entry.in_scope {
+            continue;
+        }
+        page.focus = Some(target);
+    }
+    type PendingMetrics = (Option<(u32, u32)>, Option<TextMetrics>);
+    let mut by_window: BTreeMap<u64, PendingMetrics> = BTreeMap::new();
+    for (id, width, height) in size_inputs {
+        if id.runtime_id != *runtime_id {
+            continue;
+        }
+        by_window.entry(id.value).or_default().0 = Some((width, height));
+    }
+    for (id, metrics) in text_inputs {
+        if id.runtime_id != *runtime_id {
+            continue;
+        }
+        by_window.entry(id.value).or_default().1 = Some(metrics);
+    }
+    for (key, (size, text)) in by_window {
+        let id = WindowId {
+            runtime_id: *runtime_id,
+            value: key,
+        };
+        if apply_window_metrics_locked(runtime_id, inner, id, size, text) {
+            refresh_page_view_layout(runtime_id, inner, id);
         }
     }
 }
@@ -1669,19 +2782,8 @@ fn apply_surface_update(
             window.view.map(|view| (view, tokens, accessibility))
         };
         if let Some((view_key, tokens, accessibility)) = update {
-            if let Some(view) = inner.state.views.get(&view_key) {
-                let view_id = ViewId {
-                    runtime_id: *runtime_id,
-                    value: view_key,
-                };
-                let _ = inner.adapter.update_view(
-                    view_id,
-                    &view.model,
-                    view.revision,
-                    &tokens,
-                    &accessibility,
-                );
-            }
+            let _ =
+                render_view_with_presentation(inner, runtime_id, view_key, &tokens, &accessibility);
         }
     }
     let _ = operation;
@@ -1721,19 +2823,7 @@ fn apply_window_update(
         window.view.map(|view| (view, tokens, accessibility))
     };
     if let Some((view_key, tokens, accessibility)) = update {
-        if let Some(view) = inner.state.views.get(&view_key) {
-            let view_id = ViewId {
-                runtime_id: *runtime_id,
-                value: view_key,
-            };
-            let _ = inner.adapter.update_view(
-                view_id,
-                &view.model,
-                view.revision,
-                &tokens,
-                &accessibility,
-            );
-        }
+        let _ = render_view_with_presentation(inner, runtime_id, view_key, &tokens, &accessibility);
     }
     let _ = operation;
     Ok(())
@@ -1754,6 +2844,347 @@ fn close_view_entry(inner: &mut RuntimeInner, window_id: WindowId, view_key: u64
         value: view_key,
     };
     inner.adapter.close_view(view_id);
+}
+
+fn resolve_page_state(
+    page: &PageModel,
+    intent: &FocusIntent,
+    previous: Option<&PageState>,
+    window_height: Option<u32>,
+    text_metrics: &TextMetrics,
+    measure: crate::layout::TextMeasure<'_>,
+) -> Result<PageState, UiError> {
+    let map = page.focus_map()?;
+    let (mut next_identity_generation, previous_identities) = match previous {
+        Some(previous) => (
+            previous.next_identity_generation,
+            previous.identities.clone(),
+        ),
+        None => (0, HashMap::new()),
+    };
+    let mut identities = HashMap::new();
+    for (target, role) in page.identity_targets()? {
+        let generation = match previous_identities.get(&target) {
+            Some((generation, previous_role)) if previous_role == &role => *generation,
+            _ => {
+                let generation = next_identity_generation;
+                next_identity_generation += 1;
+                generation
+            }
+        };
+        identities.insert(target, (generation, role));
+    }
+    let previous_focus = previous.and_then(|page| page.focus.as_ref());
+    let focus = map.resolve(previous_focus, intent)?;
+    let mut live_bindings = HashMap::new();
+    for (node_id, live) in page.live_fields() {
+        if !live.editable() {
+            continue;
+        }
+        let key = (node_id.clone(), live.field.action_id.clone());
+        let value = live.field.value.clone().unwrap_or_default();
+        let reset = live.accepted_reset();
+        if let Some(previous) = previous {
+            if let Some(old) = previous.live_bindings.get(&key) {
+                if reset < old.reset_revision {
+                    return Err(error_for(
+                        "update_view",
+                        node_id.as_str(),
+                        UiErrorKind::InvalidArgument,
+                    ));
+                }
+                let old_value = previous_live_value(&previous.page, &node_id).unwrap_or_default();
+                let candidate = if old_value != value || reset > old.reset_revision {
+                    value
+                } else {
+                    old.candidate.clone()
+                };
+                live_bindings.insert(
+                    key,
+                    LiveBinding {
+                        reset_revision: reset,
+                        candidate,
+                    },
+                );
+                continue;
+            }
+        }
+        live_bindings.insert(
+            key,
+            LiveBinding {
+                reset_revision: reset,
+                candidate: value,
+            },
+        );
+    }
+    let geometry = layout_page(page, text_metrics, window_height, measure);
+    let mut scroll_offsets = match previous {
+        Some(previous) => clamped_scroll_offsets(&geometry, &previous.scroll_offsets),
+        None => BTreeMap::new(),
+    };
+    if let Some(target) = &focus {
+        reveal_target(&geometry, &mut scroll_offsets, &target.node_id);
+    }
+    Ok(PageState {
+        page: page.clone(),
+        focus,
+        identities,
+        next_identity_generation,
+        live_bindings,
+        scroll_offsets,
+    })
+}
+
+fn previous_live_value(page: &PageModel, node_id: &NodeId) -> Option<String> {
+    page.live_fields()
+        .into_iter()
+        .find(|(id, _)| id == node_id)
+        .map(|(_, live)| live.field.value.clone().unwrap_or_default())
+}
+
+fn live_candidates(state: &PageState) -> BTreeMap<NodeId, String> {
+    state
+        .live_bindings
+        .iter()
+        .map(|((node, _), binding)| (node.clone(), binding.candidate.clone()))
+        .collect()
+}
+
+fn apply_live_input(
+    page: &mut PageState,
+    revision: Revision,
+    node_id: &NodeId,
+    input: LiveFieldInput,
+    events: &ViewEvents,
+) -> bool {
+    let Some((action_id, editable)) = page
+        .page
+        .live_fields()
+        .into_iter()
+        .find(|(id, _)| id == node_id)
+        .map(|(_, live)| (live.field.action_id.clone(), live.editable()))
+    else {
+        return false;
+    };
+    if !editable {
+        return false;
+    }
+    let key = (node_id.clone(), action_id.clone());
+    let Some(binding) = page.live_bindings.get_mut(&key) else {
+        return false;
+    };
+    let changed = match input {
+        LiveFieldInput::Insert(text)
+        | LiveFieldInput::Paste(text)
+        | LiveFieldInput::ImeCommit(text) => {
+            if text.is_empty() {
+                false
+            } else {
+                binding.candidate.push_str(&text);
+                true
+            }
+        }
+        LiveFieldInput::DeleteBackward => binding.candidate.pop().is_some(),
+        LiveFieldInput::Replace(text) => {
+            if binding.candidate == text {
+                false
+            } else {
+                binding.candidate = text;
+                true
+            }
+        }
+        LiveFieldInput::ImePreedit(_) | LiveFieldInput::ImeCancel => false,
+    };
+    if changed {
+        events.push_page(PageEvent::FieldEdited {
+            node_id: node_id.clone(),
+            action_id,
+            revision,
+            text: binding.candidate.clone(),
+        });
+    }
+    changed
+}
+
+fn render_view_with_presentation(
+    inner: &mut RuntimeInner,
+    runtime_id: &RuntimeId,
+    view_key: u64,
+    tokens: &DisplayTokens,
+    accessibility: &AccessibilityPreferences,
+) -> Result<(), UiError> {
+    let Some(view) = inner.state.views.get(&view_key) else {
+        return Ok(());
+    };
+    let view_id = ViewId {
+        runtime_id: *runtime_id,
+        value: view_key,
+    };
+    let revision = view.revision;
+    if let Some(page) = &view.page {
+        let live = live_candidates(page);
+        let scroll = page.scroll_offsets.clone();
+        let model = page.page.clone();
+        return inner.adapter.update_page_view(
+            view_id,
+            &model,
+            revision,
+            tokens,
+            accessibility,
+            &live,
+            &scroll,
+        );
+    }
+    let model = view.model.clone();
+    inner
+        .adapter
+        .update_view(view_id, &model, revision, tokens, accessibility)
+}
+
+fn refresh_page_view_layout(runtime_id: &RuntimeId, inner: &mut RuntimeInner, window_id: WindowId) {
+    let prepared = {
+        let Some(window) = inner.state.windows.get(&window_id.value) else {
+            return;
+        };
+        let Some(view_key) = window.view else {
+            return;
+        };
+        let Some(view) = inner.state.views.get(&view_key) else {
+            return;
+        };
+        let Some(page) = &view.page else {
+            return;
+        };
+        let measure = |text: &str, metrics: &TextMetrics| inner.adapter.text_width(text, metrics);
+        let geometry = layout_page(
+            &page.page,
+            &window.text_metrics,
+            window.metrics.as_ref().map(|metrics| metrics.height),
+            &measure,
+        );
+        let mut scroll = clamped_scroll_offsets(&geometry, &page.scroll_offsets);
+        if let Some(target) = &page.focus {
+            reveal_target(&geometry, &mut scroll, &target.node_id);
+        }
+        (
+            view_key,
+            ViewId {
+                runtime_id: *runtime_id,
+                value: view_key,
+            },
+            view.revision,
+            page.page.clone(),
+            page.focus.clone(),
+            live_candidates(page),
+            scroll,
+            window.tokens.clone(),
+            window.accessibility.clone(),
+        )
+    };
+    let (view_key, view_id, revision, model, focus, live, scroll, tokens, accessibility) = prepared;
+    if inner
+        .adapter
+        .update_page_view(
+            view_id,
+            &model,
+            revision,
+            &tokens,
+            &accessibility,
+            &live,
+            &scroll,
+        )
+        .is_ok()
+    {
+        let focus_scroll = scroll.clone();
+        if let Some(page) = inner
+            .state
+            .views
+            .get_mut(&view_key)
+            .and_then(|view| view.page.as_mut())
+        {
+            page.scroll_offsets = scroll;
+        }
+        if !inner.adapter.has_native_focus(view_id) {
+            inner
+                .adapter
+                .focus_page_target(view_id, focus.as_ref(), &focus_scroll);
+        }
+    }
+}
+
+fn apply_window_metrics_locked(
+    runtime_id: &RuntimeId,
+    inner: &mut RuntimeInner,
+    window_id: WindowId,
+    size: Option<(u32, u32)>,
+    text: Option<TextMetrics>,
+) -> bool {
+    let Some(window) = inner.state.windows.get_mut(&window_id.value) else {
+        return false;
+    };
+    if !window.open {
+        return false;
+    }
+    let valid_size = size.filter(|(width, height)| *width > 0 && *height > 0);
+    let valid_text = text.filter(|metrics| metrics.validate().is_ok());
+    if window.metrics.is_none() {
+        let mut layout_changed = false;
+        if let Some(metrics) = valid_text {
+            if metrics != window.text_metrics {
+                window.text_metrics = metrics;
+                layout_changed = true;
+            }
+        }
+        if let Some((width, height)) = valid_size {
+            window.metrics = Some(WindowMetrics {
+                window_id,
+                revision: 0,
+                width,
+                height,
+            });
+            window.metrics_revision = 0;
+            let event = WindowMetricsChanged {
+                metrics: window.metrics.clone().expect("just set"),
+                text_metrics: window.text_metrics.clone(),
+            };
+            for subscriber in &window.metrics_subscribers {
+                subscriber.push(event.clone());
+            }
+            layout_changed = true;
+        }
+        return layout_changed;
+    }
+    let effective_text = valid_text.filter(|metrics| metrics != &window.text_metrics);
+    let effective_size = valid_size.filter(|(width, height)| {
+        window
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.width != *width || metrics.height != *height)
+            .unwrap_or(true)
+    });
+    if effective_text.is_none() && effective_size.is_none() {
+        return false;
+    }
+    if let Some(metrics) = &effective_text {
+        window.text_metrics = metrics.clone();
+    }
+    let mut metrics = window.metrics.clone().expect("allocated above");
+    if let Some((width, height)) = effective_size {
+        metrics.width = width;
+        metrics.height = height;
+    }
+    window.metrics_revision += 1;
+    metrics.revision = window.metrics_revision;
+    window.metrics = Some(metrics.clone());
+    let event = WindowMetricsChanged {
+        metrics,
+        text_metrics: window.text_metrics.clone(),
+    };
+    for subscriber in &window.metrics_subscribers {
+        subscriber.push(event.clone());
+    }
+    let _ = runtime_id;
+    true
 }
 
 fn tokens_for(presentation: &ResolvedPresentation) -> (DisplayTokens, AccessibilityPreferences) {
@@ -1931,9 +3362,11 @@ mod tests {
     use crate::capability::{BackendCapabilities, CapabilitySupport};
     use crate::events::UserEventKind;
     use crate::model::{ContainerModel, LayoutSpec};
+    use crate::page::PageNode;
 
     struct FailingAdapter {
         fail_set_root: Arc<AtomicBool>,
+        fail_page: Arc<AtomicBool>,
     }
 
     impl BackendAdapter for FailingAdapter {
@@ -1983,6 +3416,41 @@ mod tests {
             Ok(())
         }
 
+        fn set_page_root(
+            &mut self,
+            _window: WindowId,
+            _view: ViewId,
+            _page: &PageModel,
+            _revision: Revision,
+            _tokens: &DisplayTokens,
+            _accessibility: &AccessibilityPreferences,
+            _live: &std::collections::BTreeMap<NodeId, String>,
+            _scroll: &std::collections::BTreeMap<NodeId, u32>,
+        ) -> Result<(), UiError> {
+            if self.fail_page.load(Ordering::SeqCst) {
+                Err(error("set_page_root", UiErrorKind::BackendFailure))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn update_page_view(
+            &mut self,
+            _view: ViewId,
+            _page: &PageModel,
+            _revision: Revision,
+            _tokens: &DisplayTokens,
+            _accessibility: &AccessibilityPreferences,
+            _live: &std::collections::BTreeMap<NodeId, String>,
+            _scroll: &std::collections::BTreeMap<NodeId, u32>,
+        ) -> Result<(), UiError> {
+            if self.fail_page.load(Ordering::SeqCst) {
+                Err(error("update_page_view", UiErrorKind::BackendFailure))
+            } else {
+                Ok(())
+            }
+        }
+
         fn close_view(&mut self, _view: ViewId) {}
 
         fn take_events(&mut self, _view: ViewId) -> Vec<UserEvent> {
@@ -2020,6 +3488,7 @@ mod tests {
         let shared = RuntimeShared::start(
             Box::new(FailingAdapter {
                 fail_set_root: Arc::clone(&fail_set_root),
+                fail_page: Arc::new(AtomicBool::new(false)),
             }),
             &[],
         )
@@ -2074,5 +3543,97 @@ mod tests {
             view.update(button_model("Old"), 3).unwrap_err().code(),
             "StaleHandle"
         );
+    }
+
+    fn page_with_button(label: &str) -> PageModel {
+        let root = NodeId::new("root");
+        let button = NodeId::new("primary.apply");
+        PageModel::new(
+            root.clone(),
+            vec![
+                PageNode::Existing(ViewNode::Container(ContainerModel {
+                    id: root,
+                    layout: LayoutSpec::default(),
+                    children: vec![button.clone()],
+                })),
+                PageNode::Existing(ViewNode::Control(ControlModel::Button(Button {
+                    control_id: ControlId::new("primary.apply"),
+                    action_id: ActionId::new("primary.apply"),
+                    label: label.to_string(),
+                    availability: Availability::Enabled,
+                    status: BusinessStatus::Idle,
+                    helper_text: None,
+                    direction: Direction::Ltr,
+                }))),
+            ],
+        )
+    }
+
+    #[test]
+    fn failed_page_update_keeps_committed_page_and_reuses_revision() {
+        let fail_page = Arc::new(AtomicBool::new(false));
+        let shared = RuntimeShared::start(
+            Box::new(FailingAdapter {
+                fail_set_root: Arc::new(AtomicBool::new(false)),
+                fail_page: Arc::clone(&fail_page),
+            }),
+            &[],
+        )
+        .expect("runtime");
+        let surface = shared
+            .create_surface(SurfaceSpec::new("main"))
+            .expect("surface");
+        let window = shared
+            .open_window(WindowSpec::new("Window", surface.id()))
+            .expect("window");
+        let target = FocusTarget::node(NodeId::new("primary.apply"));
+        let original = page_with_button("Apply");
+        let view = window
+            .set_page_root(
+                original.clone(),
+                0,
+                FocusIntent::MoveTo {
+                    target: target.clone(),
+                },
+            )
+            .expect("page root");
+        let event = UserEvent {
+            view_id: view.id(),
+            control_id: ControlId::new("primary.apply"),
+            action_id: ActionId::new("primary.apply"),
+            revision: 0,
+            kind: UserEventKind::Activated,
+        };
+        shared.inject(event.clone()).expect("inject");
+
+        fail_page.store(true, Ordering::SeqCst);
+        let replacement = page_with_button("Replacement");
+        assert_eq!(
+            view.update(
+                replacement.clone(),
+                1,
+                FocusIntent::Preserve { fallbacks: vec![] }
+            )
+            .unwrap_err()
+            .code(),
+            "BackendFailure"
+        );
+        let snapshot = view.snapshot().expect("snapshot");
+        assert_eq!(snapshot.model, original);
+        assert_eq!(snapshot.revision, 0);
+        assert_eq!(snapshot.focus, Some(target));
+        assert_eq!(snapshot.pending_events, vec![PageEvent::User(event)]);
+
+        fail_page.store(false, Ordering::SeqCst);
+        view.update(
+            replacement.clone(),
+            1,
+            FocusIntent::Preserve { fallbacks: vec![] },
+        )
+        .expect("reused revision");
+        let snapshot = view.snapshot().expect("snapshot");
+        assert_eq!(snapshot.model, replacement);
+        assert_eq!(snapshot.revision, 1);
+        shared.shutdown();
     }
 }

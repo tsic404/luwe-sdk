@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use luwe_sdk_controls::{
     AccessibilityPreferences, DisplayTokens, PasswordError, PasswordModel, PasswordSubmission,
 };
 
-use crate::accessibility::model_accessible;
+use crate::accessibility::{model_accessible, page_accessible};
 use crate::adapter::{AccessibleNode, BackendAdapter};
 use crate::capability::{
     BackendCapabilities, Capability, CapabilityProfile, CapabilityRequest, CapabilitySupport,
@@ -14,36 +14,45 @@ use crate::controls::PasswordBinding;
 use crate::error::UiError;
 use crate::events::UserEvent;
 use crate::ids::{
-    ResourceHandle, Revision, RuntimeId, SurfaceHandle, SurfaceId, ViewId, WindowHandle, WindowId,
+    NodeId, ResourceHandle, Revision, RuntimeId, SurfaceHandle, SurfaceId, ViewId, WindowHandle,
+    WindowId,
 };
+use crate::metrics::{TextMetrics, WindowMetrics, WindowMetricsEventStream};
 use crate::model::ViewModel;
+use crate::page::{FocusHandle, PageModel};
 use crate::presentation::{
-    PresentationEventStream, PresentationScope, PresentationSnapshot, ResolvedPresentation,
+    PresentationEventStream, PresentationIntent, PresentationScope, PresentationSnapshot,
+    ResolvedPresentation,
 };
 use crate::runtime::{
-    ResourceDescriptor, RuntimeShared, RuntimeSnapshot, SurfaceSpec, ViewHandle, WindowSpec,
+    PageViewHandle, ResourceDescriptor, RuntimeShared, RuntimeSnapshot, SurfaceSpec, ViewHandle,
+    WindowSpec,
 };
 
 /// Headless backend adapter: no display, no GTK, deterministic virtual state.
 struct HeadlessAdapter {
     accessible: HashMap<u64, Vec<AccessibleNode>>,
+    layout: bool,
 }
 
 impl HeadlessAdapter {
-    fn new() -> Self {
+    fn new(layout: bool) -> Self {
         Self {
             accessible: HashMap::new(),
+            layout,
         }
     }
 }
 
 impl BackendAdapter for HeadlessAdapter {
     fn capabilities(&self) -> BackendCapabilities {
+        let layout = if self.layout {
+            CapabilitySupport::supported(1)
+        } else {
+            CapabilitySupport::unsupported()
+        };
         BackendCapabilities::new(1)
-            .with(
-                Capability::WindowContainersLayout,
-                CapabilitySupport::unsupported(),
-            )
+            .with(Capability::WindowContainersLayout, layout)
             .with(Capability::Accessibility, CapabilitySupport::unsupported())
             .with(Capability::Ime, CapabilitySupport::unsupported())
             .with(Capability::Clipboard, CapabilitySupport::unsupported())
@@ -58,6 +67,12 @@ impl BackendAdapter for HeadlessAdapter {
                 CapabilitySupport::unsupported(),
             )
             .with(Capability::ProtectedInput, CapabilitySupport::supported(1))
+    }
+
+    fn text_width(&self, text: &str, metrics: &TextMetrics) -> u32 {
+        // Headless layout fixtures mirror the committed metrics measured by
+        // the graphical adapter without initializing GTK or opening a display.
+        crate::gtk_adapter::measure_text_width(text, metrics)
     }
 
     fn initial_surface_presentation(&mut self, _surface: SurfaceId) -> ResolvedPresentation {
@@ -103,6 +118,35 @@ impl BackendAdapter for HeadlessAdapter {
         self.accessible.remove(&view.value);
     }
 
+    fn set_page_root(
+        &mut self,
+        _window: WindowId,
+        view: ViewId,
+        page: &PageModel,
+        _revision: Revision,
+        _tokens: &DisplayTokens,
+        _accessibility: &AccessibilityPreferences,
+        _live: &BTreeMap<NodeId, String>,
+        _scroll: &BTreeMap<NodeId, u32>,
+    ) -> Result<(), UiError> {
+        self.accessible.insert(view.value, page_accessible(page));
+        Ok(())
+    }
+
+    fn update_page_view(
+        &mut self,
+        view: ViewId,
+        page: &PageModel,
+        _revision: Revision,
+        _tokens: &DisplayTokens,
+        _accessibility: &AccessibilityPreferences,
+        _live: &BTreeMap<NodeId, String>,
+        _scroll: &BTreeMap<NodeId, u32>,
+    ) -> Result<(), UiError> {
+        self.accessible.insert(view.value, page_accessible(page));
+        Ok(())
+    }
+
     fn take_events(&mut self, _view: ViewId) -> Vec<UserEvent> {
         Vec::new()
     }
@@ -128,7 +172,14 @@ impl HeadlessRuntime {
     }
 
     pub fn with_requirements(requests: &[CapabilityRequest]) -> Result<Self, UiError> {
-        let shared = RuntimeShared::start(Box::new(HeadlessAdapter::new()), requests)?;
+        let shared = RuntimeShared::start(Box::new(HeadlessAdapter::new(false)), requests)?;
+        Ok(Self { shared })
+    }
+
+    /// Headless fixture with the neutral layout capability negotiated so
+    /// measurement and page geometry can be tested without a display.
+    pub fn with_layout() -> Result<Self, UiError> {
+        let shared = RuntimeShared::start(Box::new(HeadlessAdapter::new(true)), &[])?;
         Ok(Self { shared })
     }
 
@@ -195,11 +246,59 @@ impl HeadlessRuntime {
         self.shared.snapshot(window)
     }
 
+    pub fn update_window_presentation(
+        &self,
+        window: WindowId,
+        intent: PresentationIntent,
+    ) -> Result<PresentationSnapshot, UiError> {
+        self.shared.update_window_presentation(window, intent)
+    }
+
+    pub fn request_focus(&self, handle: &FocusHandle) -> Result<(), UiError> {
+        self.shared.focus_handle_request(handle)
+    }
+
+    pub fn measure_page(&self, window: &WindowHandle, page: &PageModel) -> Result<u32, UiError> {
+        self.shared.measure_page(window.id, window.generation, page)
+    }
+
     pub fn accessible_state(&self, view: &ViewHandle) -> Vec<AccessibleNode> {
         match view.id() {
             Some(id) => self.shared.accessible_state(id),
             None => Vec::new(),
         }
+    }
+
+    pub fn page_accessible_state(&self, view: &PageViewHandle) -> Vec<AccessibleNode> {
+        view.accessible_state()
+    }
+
+    pub fn window_metrics(&self, window: WindowId) -> Result<Option<WindowMetrics>, UiError> {
+        self.shared.window_metrics(window)
+    }
+
+    pub fn observe_metrics(
+        &self,
+        window: WindowId,
+    ) -> Result<(Option<WindowMetrics>, WindowMetricsEventStream), UiError> {
+        self.shared.observe_metrics(window)
+    }
+
+    pub fn inject_window_size(
+        &self,
+        window: &WindowHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), UiError> {
+        self.shared.inject_window_size(window, width, height)
+    }
+
+    pub fn inject_text_metrics(
+        &self,
+        window: &WindowHandle,
+        metrics: TextMetrics,
+    ) -> Result<(), UiError> {
+        self.shared.inject_text_metrics(window, metrics)
     }
 
     pub fn bind_password(

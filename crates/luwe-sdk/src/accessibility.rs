@@ -3,6 +3,7 @@ use luwe_sdk_controls::{ActionSpec, Availability, ControlModel, ExtendedControlM
 use crate::adapter::{AccessibleNode, AccessibleRole, AccessibleState};
 use crate::ids::NodeId;
 use crate::model::{ViewModel, ViewNode};
+use crate::page::{FocusTarget, PageModel, PageNode, TextRole};
 
 /// Backend-neutral accessible projection shared by runtime adapters so
 /// conformance fixtures compare semantics rather than widget-tree details.
@@ -23,41 +24,118 @@ fn collect_model_accessible(model: &ViewModel, id: &NodeId, nodes: &mut Vec<Acce
             }
         }
         ViewNode::Control(control) => push_control_accessible(control, nodes),
-        ViewNode::Extended(control) => match control {
-            ExtendedControlModel::Existing(control) => push_control_accessible(control, nodes),
-            ExtendedControlModel::Checkbox(checkbox) => nodes.push(AccessibleNode {
-                role: AccessibleRole::CheckBox,
-                name: checkbox.name.clone(),
-                states: vec![
-                    availability_state(&checkbox.availability),
-                    if checkbox.checked {
-                        AccessibleState::Checked
-                    } else {
-                        AccessibleState::Unchecked
-                    },
-                ],
+        ViewNode::Extended(control) => push_extended_accessible(control, nodes),
+    }
+}
+
+fn push_extended_accessible(control: &ExtendedControlModel, nodes: &mut Vec<AccessibleNode>) {
+    match control {
+        ExtendedControlModel::Existing(control) => push_control_accessible(control, nodes),
+        ExtendedControlModel::Checkbox(checkbox) => nodes.push(AccessibleNode {
+            role: AccessibleRole::CheckBox,
+            name: checkbox.name.clone(),
+            states: vec![
+                availability_state(&checkbox.availability),
+                if checkbox.checked {
+                    AccessibleState::Checked
+                } else {
+                    AccessibleState::Unchecked
+                },
+            ],
+            children: Vec::new(),
+        }),
+        ExtendedControlModel::Slider(slider) => nodes.push(AccessibleNode {
+            role: AccessibleRole::Slider,
+            name: slider.name.clone(),
+            states: vec![availability_state(&slider.availability)],
+            children: Vec::new(),
+        }),
+        ExtendedControlModel::Textarea(textarea) => nodes.push(AccessibleNode {
+            role: AccessibleRole::TextBox,
+            name: textarea.name.clone(),
+            states: vec![availability_state(&textarea.availability)],
+            children: Vec::new(),
+        }),
+        ExtendedControlModel::FieldState(field_state) => nodes.push(AccessibleNode {
+            role: AccessibleRole::TextBox,
+            name: field_state.field.name.clone(),
+            states: vec![availability_state(&field_state.field.availability)],
+            children: Vec::new(),
+        }),
+        _ => {}
+    }
+}
+
+/// Accessible projection for the compatible page tree. Headings keep an
+/// explicit heading role so assistive technology does not read them as alerts.
+pub(crate) fn page_accessible(page: &PageModel) -> Vec<AccessibleNode> {
+    let map = page.focus_map().ok();
+    let mut nodes = Vec::new();
+    collect_page_accessible(page, &page.root, map.as_ref(), &mut nodes);
+    nodes
+}
+
+fn collect_page_accessible(
+    page: &PageModel,
+    id: &NodeId,
+    map: Option<&crate::page::FocusMap>,
+    nodes: &mut Vec<AccessibleNode>,
+) {
+    let Some(node) = page.node(id) else {
+        return;
+    };
+    match node {
+        PageNode::Existing(ViewNode::Container(container)) => {
+            for child in &container.children {
+                collect_page_accessible(page, child, map, nodes);
+            }
+        }
+        PageNode::Existing(ViewNode::Control(control)) => push_control_accessible(control, nodes),
+        PageNode::Existing(ViewNode::Extended(control)) => push_extended_accessible(control, nodes),
+        PageNode::Heading(heading) => {
+            let focusable =
+                map.is_some_and(|map| map.is_focusable(&FocusTarget::node(heading.id.clone())));
+            let states = if focusable {
+                vec![AccessibleState::Enabled, AccessibleState::Focusable]
+            } else {
+                vec![AccessibleState::Enabled]
+            };
+            nodes.push(AccessibleNode {
+                role: AccessibleRole::Other("heading".to_string()),
+                name: heading.text.clone(),
+                states,
                 children: Vec::new(),
-            }),
-            ExtendedControlModel::Slider(slider) => nodes.push(AccessibleNode {
-                role: AccessibleRole::Slider,
-                name: slider.name.clone(),
-                states: vec![availability_state(&slider.availability)],
+            });
+        }
+        PageNode::Text(text) => {
+            let role = match text.role {
+                TextRole::Body | TextRole::Caption => "text",
+                TextRole::Status => "status",
+                TextRole::Badge => "badge",
+            };
+            nodes.push(AccessibleNode {
+                role: AccessibleRole::Other(role.to_string()),
+                name: text.text.clone(),
+                states: Vec::new(),
                 children: Vec::new(),
-            }),
-            ExtendedControlModel::Textarea(textarea) => nodes.push(AccessibleNode {
-                role: AccessibleRole::TextBox,
-                name: textarea.name.clone(),
-                states: vec![availability_state(&textarea.availability)],
-                children: Vec::new(),
-            }),
-            ExtendedControlModel::FieldState(field_state) => nodes.push(AccessibleNode {
-                role: AccessibleRole::TextBox,
-                name: field_state.field.name.clone(),
-                states: vec![availability_state(&field_state.field.availability)],
-                children: Vec::new(),
-            }),
-            _ => {}
-        },
+            });
+        }
+        PageNode::Card(card) => {
+            for child in &card.children {
+                collect_page_accessible(page, child, map, nodes);
+            }
+        }
+        PageNode::VerticalScroll(scroll) => {
+            for child in &scroll.children {
+                collect_page_accessible(page, child, map, nodes);
+            }
+        }
+        PageNode::LiveField(live) => nodes.push(AccessibleNode {
+            role: AccessibleRole::TextBox,
+            name: live.field.name.clone(),
+            states: vec![availability_state(&live.field.availability)],
+            children: Vec::new(),
+        }),
     }
 }
 
